@@ -9,8 +9,13 @@ export async function fetchLeadsTrend() {
 }
 
 export async function fetchRecentLeads() {
-  const res = await fetch("/api/recent-leads");
-  return await res.json();
+  // Fallback: server provides /api/leads; take latest 5 entries for dashboard preview
+  const res = await fetch("/api/leads");
+  const data = await res.json();
+  if (Array.isArray(data)) return data.slice(0, 5);
+  // support other shapes
+  if (data && Array.isArray(data.rows)) return data.rows.slice(0,5);
+  return [];
 }
 
 export async function fetchESGBreakdown() {

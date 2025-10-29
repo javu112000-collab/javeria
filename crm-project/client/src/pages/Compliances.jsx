@@ -1,6 +1,10 @@
 import React, { useState, useRef, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
+import BackButton from "../components/BackButton";
 import axios from "axios";
+import Papa from 'papaparse';
+import * as XLSX from 'xlsx';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
 
 const USER_ROLE = "officer"; // Change to "auditor" to test view-only
 
@@ -23,30 +27,264 @@ const DEPARTMENTS = ["HR", "Legal", "Sustainability", "Finance"];
 
 
 export default function Compliances() {
-  const navigate = useNavigate();
+  // Use BackButton component for history-based fallback navigation
+  const API_BASE = process.env.REACT_APP_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : '');
+  const api = axios.create({ baseURL: API_BASE });
   const [docs, setDocs] = useState([]);
+  const [reminders, setReminders] = useState([]);
+  const [notifications, setNotifications] = useState([]);
+  const [lastUpdated, setLastUpdated] = useState(null);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
   const [uploadError, setUploadError] = useState("");
+  const [selectedFiles, setSelectedFiles] = useState([]);
   const [filters, setFilters] = useState({ type: "", status: "", date: "", department: "", owner: "" });
   const [search, setSearch] = useState("");
   const [calendarMonth, setCalendarMonth] = useState(new Date().toISOString().slice(0, 7));
   const [selectedDate, setSelectedDate] = useState("");
   const fileInput = useRef();
+  const [showViewer, setShowViewer] = useState(false);
+  const [viewerUrl, setViewerUrl] = useState('');
+  const [viewerType, setViewerType] = useState('');
+  const [viewerName, setViewerName] = useState('');
+  const [viewerInfo, setViewerInfo] = useState('');
 
-  // Fetch compliance docs from backend
+  // helper to normalize various date/time shapes to YYYY-MM-DD
+  const normalizeDate = (val) => {
+    if (!val) return "";
+    // If it's already YYYY-MM or YYYY-MM-DD, try to extract the date
+    if (typeof val === 'string') {
+      const m = val.match(/(\d{4}-\d{2}-\d{2})/);
+      if (m) return m[1];
+      // if it's YYYY-MM, return first day
+      const m2 = val.match(/(\d{4}-\d{2})/);
+      if (m2) return `${m2[1]}-01`;
+    }
+    const d = new Date(val);
+    if (!isNaN(d)) return d.toISOString().slice(0, 10);
+    return "";
+  };
+
+  // Fetch compliance docs, reminders, and notifications from backend
   const fetchDocs = async () => {
     try {
-      const res = await axios.get("/api/compliances");
-      setDocs(res.data);
+  const res = await api.get("/api/compliances");
+      const normalized = (res.data || []).map(d => ({
+        id: d.id,
+        name: d.name || d.filename || 'Untitled',
+        type: d.type || d.regulation || 'Unknown',
+        department: d.department || 'Sustainability',
+        owner: d.owner || d.uploader || 'Unknown',
+        status: d.status || 'Pending',
+        reviewer: d.reviewer || '',
+        submitted: normalizeDate(d.submitted || d.created_at || d.timestamp) || '',
+        deadline: normalizeDate(d.due_date || d.deadline) || '',
+        remarks: d.notes || d.remarks || '',
+        attachments: d.attachments || (d.filename ? [d.filename] : []) || [],
+        history: d.history || []
+      }));
+      setDocs(normalized);
+      setLastUpdated(new Date().toISOString());
     } catch (err) {
       console.error("Failed to fetch compliance docs", err);
+    }
+  };
+  const fetchReminders = async () => {
+    try {
+  const res = await api.get("/api/reminders");
+      const normalized = (res.data || []).map(r => ({
+        id: r.id,
+        task: r.task || r.title || r.message || '',
+        due: normalizeDate(r.due || r.date || r.timestamp || r.time || r.created_at),
+        type: r.type || 'Reminder',
+        done: Boolean(r.done),
+      }));
+      setReminders(normalized);
+    } catch (err) {
+      console.error("Failed to fetch reminders", err);
+    }
+  };
+  const fetchNotifications = async () => {
+    try {
+  const res = await api.get("/api/notifications");
+      const normalized = (res.data || []).map(n => ({
+        id: n.id,
+        type: n.type || 'notification',
+        message: n.message || n.title || '',
+        time: normalizeDate(n.time || n.timestamp || n.date || n.created_at),
+        read: Boolean(n.read),
+      }));
+      setNotifications(normalized);
+    } catch (err) {
+      console.error("Failed to fetch notifications", err);
     }
   };
 
   useEffect(() => {
     fetchDocs();
+    fetchReminders();
+    fetchNotifications();
+    // Poll for changes so dashboard cards update in near-real-time
+    const interval = setInterval(() => {
+      fetchDocs();
+      fetchReminders();
+      fetchNotifications();
+    }, 10000); // every 10s
+
+    // Listen for external events (e.g., calendar sync or other pages) to refresh immediately
+    const onCalendarUpdated = (e) => {
+      console.debug('calendar:updated event received', e && e.detail);
+      fetchDocs();
+      fetchReminders();
+      fetchNotifications();
+    };
+    window.addEventListener('calendar:updated', onCalendarUpdated);
+
+    // Allow other parts of the app to request a refresh of compliances
+    const onCompliancesRefresh = (e) => {
+      console.debug('compliances:refresh event received', e && e.detail);
+      fetchDocs();
+    };
+    window.addEventListener('compliances:refresh', onCompliancesRefresh);
+
+    // When the tab becomes visible again, refresh data immediately
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        fetchDocs();
+        fetchReminders();
+        fetchNotifications();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    // Try to connect to a server-sent events stream (optional). If server doesn't expose it,
+    // this will fail silently and we fall back to polling above.
+    let es;
+    try {
+      if (typeof EventSource !== 'undefined') {
+        const sseUrl = (API_BASE || '') + '/api/events/compliances';
+        es = new EventSource(sseUrl);
+        es.addEventListener('message', (msg) => {
+          // expect payload with { type: 'compliance.updated' } or similar
+          try {
+            const data = JSON.parse(msg.data || '{}');
+            console.debug('SSE message for compliances:', data);
+            // For relevant events, refresh lists
+            if (!data || !data.type || data.type.includes('compliance')) {
+              fetchDocs();
+              fetchReminders();
+              fetchNotifications();
+            }
+          } catch (parseErr) {
+            // Not JSON — just trigger a refresh
+            fetchDocs();
+          }
+        });
+        es.addEventListener('error', (err) => {
+          console.debug('SSE error (closing):', err);
+          try {
+            es.close();
+          } catch (errClose) {
+            console.debug('Failed to close SSE after error event', errClose);
+          }
+        });
+      }
+    } catch (e) {
+      console.debug('SSE connection not available', e);
+      es = null;
+    }
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('calendar:updated', onCalendarUpdated);
+      window.removeEventListener('compliances:refresh', onCompliancesRefresh);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (es) {
+        try {
+          es.close();
+        } catch (errClose) {
+          console.debug('Failed to close SSE on cleanup', errClose);
+        }
+      }
+    };
   }, []);
+
+  // Export helpers
+  const mapForExport = (rows) => rows.map(r => ({
+    id: r.id,
+    name: r.name,
+    type: r.type,
+    department: r.department,
+    owner: r.owner,
+    status: r.status,
+    reviewer: r.reviewer,
+    submitted: r.submitted,
+    deadline: r.deadline,
+    remarks: r.remarks,
+    attachments: (r.attachments || []).join('; ')
+  }));
+
+  const exportCSV = (rows) => {
+    try {
+      const data = mapForExport(rows);
+      const csv = Papa.unparse(data);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `compliances_${new Date().toISOString().slice(0,10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('CSV export failed', err);
+    }
+  };
+
+  const exportXLSX = (rows) => {
+    try {
+      const data = mapForExport(rows);
+      const ws = XLSX.utils.json_to_sheet(data);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Compliances');
+      const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+      const blob = new Blob([wbout], { type: 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `compliances_${new Date().toISOString().slice(0,10)}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('XLSX export failed', err);
+    }
+  };
+
+  const exportPDF = (rows) => {
+    try {
+      const data = mapForExport(rows);
+      const doc = new jsPDF({ orientation: 'landscape' });
+      const columns = [
+        { header: 'ID', dataKey: 'id' },
+        { header: 'Name', dataKey: 'name' },
+        { header: 'Type', dataKey: 'type' },
+        { header: 'Department', dataKey: 'department' },
+        { header: 'Owner', dataKey: 'owner' },
+        { header: 'Status', dataKey: 'status' },
+        { header: 'Submitted', dataKey: 'submitted' },
+        { header: 'Deadline', dataKey: 'deadline' },
+        { header: 'Attachments', dataKey: 'attachments' }
+      ];
+  // use the exported autoTable function (works reliably with module bundlers)
+  autoTable(doc, { columns, body: data, styles: { fontSize: 8 } });
+      doc.save(`compliances_${new Date().toISOString().slice(0,10)}.pdf`);
+    } catch (err) {
+      console.error('PDF export failed', err);
+    }
+  };
 
   // Compliance Score Calculation
   const complianceScore = docs.length > 0 ? Math.round(
@@ -58,15 +296,20 @@ export default function Compliances() {
       : complianceScore >= 50
       ? "bg-yellow-100 text-yellow-800"
       : "bg-red-100 text-red-800";
-  const handleFileUpload = async (e) => {
+  const handleFileUpload = async (eOrFiles) => {
     if (USER_ROLE !== "officer") return;
-    const files = Array.from(e.target.files);
+    // Support being called with an event (input onchange) or with an array of File objects
+    let files = [];
+    if (!eOrFiles) return;
+    if (eOrFiles.target && eOrFiles.target.files) files = Array.from(eOrFiles.target.files);
+    else if (Array.isArray(eOrFiles)) files = eOrFiles;
+    else if (eOrFiles instanceof FileList) files = Array.from(eOrFiles);
     setUploadError("");
     if (!files.length) return;
     // Validate all files
     for (const file of files) {
       const validTypes = FILE_TYPES.flatMap(f => f.accept.split(","));
-      if (!validTypes.some(type => file.name.endsWith(type.replace(".", "")))) {
+      if (!validTypes.some(type => file.name.toLowerCase().endsWith(type.replace(".", "").toLowerCase()))) {
         setUploadError("Invalid file type.");
         return;
       }
@@ -77,20 +320,233 @@ export default function Compliances() {
     }
     setUploading(true);
     setProgress(0);
-    const formData = new FormData();
-    files.forEach(file => formData.append("files", file));
+    const uploadedResponses = [];
     try {
-      await axios.post("/api/compliances/upload", formData, {
-        onUploadProgress: (progressEvent) => {
-          setProgress(Math.round((progressEvent.loaded * 100) / progressEvent.total));
-        }
+      console.debug('Starting upload for files:', files.map(f => f.name));
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const fd = new FormData();
+        fd.append('file', file);
+        // upload each file and report per-file progress into an overall progress
+        const res = await api.post('/api/upload', fd, {
+          // Do NOT set Content-Type manually for multipart/form-data in browser;
+          // let the browser/axios set the correct boundary.
+          onUploadProgress: (pe) => {
+            const pct = pe.total ? Math.round((pe.loaded * 100) / pe.total) : 0;
+            // overall progress across files
+            const overall = Math.round(((i) * 100 + pct) / files.length);
+            setProgress(overall);
+          }
+        });
+        uploadedResponses.push({ res: res.data || {}, file });
+      }
+  setProgress(100);
+  setUploading(false);
+
+      const now = new Date().toISOString().slice(0,10);
+      const newDocs = uploadedResponses.map(({ res, file }) => {
+        const original = res.originalname || file.name;
+        const filename = res.filename || file.name;
+        return {
+          id: `tmp-${Date.now()}-${Math.random().toString(36).slice(2,8)}`,
+          name: original,
+          type: file.name.endsWith('.pdf') ? 'PDF' : file.name.split('.').pop().toUpperCase(),
+          department: 'Sustainability',
+          owner: 'You',
+          status: 'Pending',
+          reviewer: '',
+          submitted: now,
+          deadline: res.year ? `${res.year}-12-31` : '',
+          remarks: res.summary || '',
+          attachments: [filename],
+          history: [ { time: now, action: 'Uploaded', user: 'You' } ]
+        };
       });
+
+      // Optimistically show the uploaded documents immediately
+      setDocs(prev => [...newDocs, ...prev]);
+
+      // clear selected files and reset input
+      setSelectedFiles([]);
+      if (fileInput && fileInput.current) fileInput.current.value = null;
+
+      // Attempt to persist minimal compliance metadata on the server as well
+      try {
+        // Persist and capture server responses so we can replace optimistic entries
+        const saved = [];
+        for (const doc of newDocs) {
+          const resp = await api.post('/api/compliances', {
+            name: doc.name,
+            status: doc.status,
+            due_date: doc.deadline,
+            notes: doc.remarks,
+            attachments: doc.attachments
+          });
+          saved.push({ clientId: doc.id, serverRow: resp.data });
+        }
+        // Replace optimistic docs with server-supplied rows
+        setDocs(prev => {
+          const byId = Object.fromEntries(prev.map(d => [d.id, d]));
+          for (const s of saved) {
+            // find index of optimistic entry
+            const idx = prev.findIndex(p => p.id === s.clientId);
+            if (idx !== -1) {
+              prev[idx] = {
+                id: s.serverRow.id,
+                name: s.serverRow.name || prev[idx].name,
+                type: prev[idx].type,
+                department: prev[idx].department,
+                owner: prev[idx].owner,
+                status: s.serverRow.status || prev[idx].status,
+                reviewer: prev[idx].reviewer,
+                submitted: prev[idx].submitted,
+                deadline: s.serverRow.due_date || prev[idx].deadline,
+                remarks: s.serverRow.notes || prev[idx].remarks,
+                attachments: s.serverRow.attachments || prev[idx].attachments,
+                history: prev[idx].history || []
+              };
+            } else {
+              // append if not found
+              prev.unshift({
+                id: s.serverRow.id,
+                name: s.serverRow.name,
+                type: 'Unknown',
+                department: 'Sustainability',
+                owner: 'You',
+                status: s.serverRow.status || 'Pending',
+                reviewer: '',
+                submitted: new Date().toISOString().slice(0,10),
+                deadline: s.serverRow.due_date || '',
+                remarks: s.serverRow.notes || '',
+                attachments: s.serverRow.attachments || [],
+                history: []
+              });
+            }
+          }
+          return [...prev];
+        });
+          // Ensure we refresh canonical server state and notify other components
+          try {
+            fetchDocs();
+            window.dispatchEvent(new CustomEvent('compliances:updated', { detail: { count: saved.length } }));
+          } catch (e) {
+            console.warn('Failed to trigger compliances:updated event', e);
+          }
+      } catch (persistErr) {
+        console.warn('Failed to persist compliance entry on server:', persistErr && persistErr.message ? persistErr.message : persistErr);
+        // If persistence fails, refresh to get canonical server state
+        fetchDocs();
+      }
+    } catch (err) {
+      console.error('Upload error full:', err);
+      const serverMsg = err && err.response && (err.response.data && (err.response.data.message || err.response.data.error))
+        ? (err.response.data.message || err.response.data.error)
+        : null;
+      setUploadError(serverMsg || (err && err.message) || 'Upload failed.');
+    } finally {
+      // Ensure uploading flag is reset in all cases
       setUploading(false);
-      setProgress(100);
+    }
+  };
+
+  // View/download/edit/delete handlers
+  const viewDocument = async (doc) => {
+    // If attachments exist, show first attachment in an in-page viewer (PDF embedded)
+    if (doc.attachments && doc.attachments.length > 0) {
+      const filename = doc.attachments[0];
+      // Prefer server absolute URL when running from dev server to avoid hitting CRA dev server
+      const url = API_BASE ? `${API_BASE}/files/${encodeURIComponent(filename)}` : `/files/${encodeURIComponent(filename)}`;
+      const extMatch = filename.match(/\.([0-9a-zA-Z]+)(?:\?.*)?$/);
+      const ext = extMatch ? extMatch[1].toLowerCase() : '';
+      setViewerUrl(url);
+      // If filename lacks an extension, attempt to HEAD the file to detect content-type (use api which has baseURL)
+      if (!ext) {
+        try {
+          // use the absolute URL when available to avoid CRA proxy issues
+          const headUrl = API_BASE ? `${API_BASE}/files/${encodeURIComponent(filename)}` : `/files/${encodeURIComponent(filename)}`;
+          const headRes = await axios.head(headUrl);
+          const ct = (headRes && headRes.headers && (headRes.headers['content-type'] || headRes.headers['Content-Type'])) || '';
+          if (ct.includes('pdf')) setViewerType('pdf');
+          else setViewerType('other');
+        } catch (e) {
+          // ignore — fallback to extension-based or 'other'
+          setViewerType('other');
+        }
+      } else {
+        setViewerType(ext);
+      }
+      setViewerName(filename);
+      setShowViewer(true);
+      return;
+    }
+    // If this is a temporary (optimistic) doc created client-side (eg id starts with tmp-),
+    // don't call the backend (it won't exist yet) — show local details in the viewer instead.
+    if (typeof doc.id === 'string' && doc.id.startsWith && doc.id.startsWith('tmp-')) {
+      const info = `Name: ${doc.name || '—'}\nStatus: ${doc.status || '—'}\nDue: ${doc.deadline || '—'}\nNotes: ${doc.remarks || ''}`;
+      setViewerInfo(info);
+      setViewerType('info');
+      setViewerName(doc.name || 'Document details');
+      setShowViewer(true);
+      return;
+    }
+
+    // otherwise fetch the full compliance entry from the server and show details
+    try {
+  const { data } = await api.get(`/api/compliances/${doc.id}`);
+      const info = `Name: ${data.name || '—'}\nStatus: ${data.status || '—'}\nDue: ${data.due_date || '—'}\nNotes: ${data.notes || ''}`;
+      setViewerInfo(info);
+      setViewerType('info');
+      setViewerName(data.name || `Compliance ${doc.id}`);
+      setShowViewer(true);
+    } catch (err) {
+      // Log full Axios error for debugging (response, status, url)
+      console.error('View failed', err, err && err.response ? err.response.data : null);
+      const status = err && err.response && err.response.status ? err.response.status : null;
+      const url = err && err.config && err.config.url ? err.config.url : '';
+      const msg = status ? `Failed to load document details (HTTP ${status})` : `Failed to load document details: ${err && err.message ? err.message : 'unknown error'}`;
+      window.alert(`${msg}\nRequest: ${url}`);
+    }
+  };
+
+  const downloadDocument = (doc) => {
+    if (doc.attachments && doc.attachments.length > 0) {
+      const filename = doc.attachments[0];
+      const url = API_BASE ? `${API_BASE}/files/${encodeURIComponent(filename)}` : `/files/${encodeURIComponent(filename)}`;
+      // Create link and click
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+  window.alert('No attachment to download');
+  };
+
+  const editDocument = async (doc) => {
+    // For simplicity, prompt for a new status; a proper UI would be better
+  const newStatus = window.prompt('Enter new status for this document (Pending, Under Review, Approved, Rejected):', doc.status || 'Pending');
+    if (!newStatus) return;
+    try {
+  await api.put(`/api/compliances/${doc.id}`, { status: newStatus });
+      // refresh
       fetchDocs();
     } catch (err) {
-      setUploading(false);
-      setUploadError("Upload failed.");
+      console.error('Edit failed', err);
+      alert('Failed to update document');
+    }
+  };
+
+  const deleteDocument = async (doc) => {
+  if (!window.confirm('Delete this document? This cannot be undone.')) return;
+    try {
+  await api.delete(`/api/compliances/${doc.id}`);
+      // optimistic remove
+      setDocs(prev => prev.filter(d => d.id !== doc.id));
+    } catch (err) {
+      console.error('Delete failed', err);
+      alert('Failed to delete');
     }
   };
 
@@ -106,22 +562,50 @@ export default function Compliances() {
 
   // Dashboard widgets
   const totalSubmissions = docs.length;
-  const pendingReviews = docs.filter(d => d.status === "Pending" || d.status === "Under Review").length;
-  const upcomingDeadlines = docs.filter(d => d.deadline && new Date(d.deadline) > new Date()).length;
+  const pendingReviewsCount = docs.filter(d => d.status === "Pending" || d.status === "Under Review").length;
+  const pendingReviewsPercent = totalSubmissions ? Math.round((pendingReviewsCount / totalSubmissions) * 100) : 0;
+  // Upcoming deadlines: count calendar events (deadlines, reminders, notifications)
+  // within the next 30 days from today. This makes the card reflect calendar data
+  // rather than only documents stored in `docs`.
+  const todayDate = new Date();
+  const ms30 = 30 * 24 * 60 * 60 * 1000; // 30 days
+  const windowEnd = new Date(todayDate.getTime() + ms30);
+  const upcomingDocs = docs.filter(d => {
+    if (!d.deadline) return false;
+    const dt = new Date(d.deadline);
+    return !isNaN(dt) && dt >= todayDate && dt <= windowEnd;
+  });
+  const upcomingReminders = reminders.filter(r => {
+    if (!r.due) return false;
+    const dt = new Date(r.due);
+    return !isNaN(dt) && dt >= todayDate && dt <= windowEnd;
+  });
+  const upcomingNotifications = notifications.filter(n => {
+    if (!n.time) return false;
+    const dt = new Date(n.time);
+    return !isNaN(dt) && dt >= todayDate && dt <= windowEnd;
+  });
+  const upcomingDeadlines = upcomingDocs.length + upcomingReminders.length + upcomingNotifications.length;
 
   // Calendar days (simple month grid)
   const daysInMonth = new Date(Number(calendarMonth.split("-")[0]), Number(calendarMonth.split("-")[1]), 0).getDate();
   const calendarDocs = docs.filter(d => d.deadline && d.deadline.startsWith(calendarMonth));
+  const calendarReminders = reminders.filter(r => r.due && r.due.startsWith(calendarMonth));
+  // For notifications, assume notifications with a 'time' field in YYYY-MM-DD format
+  const calendarNotifications = notifications.filter(n => n.time && n.time.startsWith(calendarMonth));
   const today = new Date().toISOString().slice(0, 10);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] p-0 md:p-8 text-white">
       <div className="max-w-6xl mx-auto">
         <header className="mb-8 w-full flex items-center justify-between">
-          <h1 className="text-3xl font-extrabold text-[#00ADB5] mb-2">
-            Compliance Management
-          </h1>
-          {/* Removed Back to Dashboard button */}
+          <div className="flex items-center gap-4">
+            <h1 className="text-3xl font-extrabold text-[#00ADB5] mb-2">Compliance Management</h1>
+            <BackButton className="bg-[#16213E] border border-[#00ADB5] text-[#00ADB5] px-3 py-1 rounded hover:bg-[#0f2a3a] ml-4">← Back</BackButton>
+            <div className="text-sm text-[#B8C1EC] ml-4 hidden md:block">
+              Last updated: {lastUpdated ? new Date(lastUpdated).toLocaleString() : '—'}
+            </div>
+          </div>
         </header>
 
         {/* Dashboard Widgets */}
@@ -131,8 +615,8 @@ export default function Compliances() {
             <span className="text-sm text-[#B8C1EC] mt-2">Total Submissions</span>
           </div>
           <div className="glass-card flex flex-col items-center">
-            <span className="text-3xl font-bold text-[#FF5722]">{pendingReviews}</span>
-            <span className="text-sm text-[#B8C1EC] mt-2">Pending Reviews</span>
+            <span className="text-3xl font-bold text-[#FF5722]">{pendingReviewsPercent}%</span>
+            <span className="text-sm text-[#B8C1EC] mt-2">Pending Reviews ({pendingReviewsCount})</span>
           </div>
           <div className={`glass-card flex flex-col items-center ${scoreColor}`}>
             <span className="text-3xl font-bold text-[#00ADB5]">{complianceScore}%</span>
@@ -161,8 +645,11 @@ export default function Compliances() {
               const day = String(i + 1).padStart(2, "0");
               const dateStr = `${calendarMonth}-${day}`;
               const docsForDay = calendarDocs.filter(d => d.deadline === dateStr);
+              const remindersForDay = calendarReminders.filter(r => r.due === dateStr);
+              const notificationsForDay = calendarNotifications.filter(n => n.time === dateStr);
               const isToday = dateStr === today;
               const isOverdue = docsForDay.some(d => new Date(d.deadline) < new Date(today));
+              const hasEvents = docsForDay.length + remindersForDay.length + notificationsForDay.length > 0;
               return (
                 <button
                   key={dateStr}
@@ -170,7 +657,7 @@ export default function Compliances() {
                   onClick={() => setSelectedDate(dateStr)}
                   className={`h-16 w-full flex flex-col justify-start items-center rounded border focus:outline-none
                     ${isToday ? "border-[#00ADB5]" : ""}
-                    ${docsForDay.length === 0 ? "bg-[#16213E]/40 border-[#B8C1EC] text-[#B8C1EC]" : isOverdue ? "bg-[#FF5722]/20 border-[#FF5722] text-[#FF5722]" : "bg-[#00ADB5]/20 border-[#00ADB5] text-[#00ADB5]"}
+                    ${!hasEvents ? "bg-[#16213E]/40 border-[#B8C1EC] text-[#B8C1EC]" : isOverdue ? "bg-[#FF5722]/20 border-[#FF5722] text-[#FF5722]" : "bg-[#00ADB5]/20 border-[#00ADB5] text-[#00ADB5]"}
                     ${selectedDate === dateStr ? "ring-2 ring-[#00ADB5]" : ""}
                   `}
                 >
@@ -178,6 +665,16 @@ export default function Compliances() {
                   {docsForDay.length > 0 && (
                     <span className="text-[10px] mt-1 font-semibold">
                       {docsForDay.length} deadline{docsForDay.length > 1 ? "s" : ""}
+                    </span>
+                  )}
+                  {remindersForDay.length > 0 && (
+                    <span className="text-[10px] mt-1 font-semibold text-yellow-400">
+                      {remindersForDay.length} reminder{remindersForDay.length > 1 ? "s" : ""}
+                    </span>
+                  )}
+                  {notificationsForDay.length > 0 && (
+                    <span className="text-[10px] mt-1 font-semibold text-pink-400">
+                      {notificationsForDay.length} notification{notificationsForDay.length > 1 ? "s" : ""}
                     </span>
                   )}
                   {isOverdue && <span className="text-xs text-pink-400 font-bold">Overdue</span>}
@@ -189,16 +686,19 @@ export default function Compliances() {
           {selectedDate && (
             <div className="mt-4">
               <h3 className="text-md font-semibold mb-2 text-[#00ADB5]">
-                Deadlines for {selectedDate}:
+                Events for {selectedDate}:
               </h3>
-              {calendarDocs.filter(d => d.deadline === selectedDate).length === 0 ? (
-                <div className="text-[#B8C1EC] text-sm">No deadlines.</div>
+              {calendarDocs.filter(d => d.deadline === selectedDate).length === 0 &&
+               calendarReminders.filter(r => r.due === selectedDate).length === 0 &&
+               calendarNotifications.filter(n => n.time === selectedDate).length === 0 ? (
+                <div className="text-[#B8C1EC] text-sm">No events.</div>
               ) : (
                 <ul className="space-y-1">
+                  {/* Compliance Deadlines */}
                   {calendarDocs
                     .filter(d => d.deadline === selectedDate)
                     .map(d => (
-                      <li key={d.id} className="flex items-center gap-2">
+                      <li key={"doc-"+d.id} className="flex items-center gap-2">
                         <span className="font-semibold text-[#00ADB5]">{d.name}</span>
                         <span className="text-xs bg-[#16213E]/60 rounded px-2 py-0.5 text-[#B8C1EC]">{d.type}</span>
                         <span className="text-xs text-[#B8C1EC]">Owner: {d.owner}</span>
@@ -206,6 +706,26 @@ export default function Compliances() {
                         {new Date(d.deadline) < new Date(today) && (
                           <span className="text-xs text-[#FF5722] font-bold">Overdue</span>
                         )}
+                      </li>
+                    ))}
+                  {/* Reminders */}
+                  {calendarReminders
+                    .filter(r => r.due === selectedDate)
+                    .map(r => (
+                      <li key={"rem-"+r.id} className="flex items-center gap-2">
+                        <span className="font-semibold text-yellow-400">⏰ {r.task}</span>
+                        <span className="text-xs bg-yellow-500/20 rounded px-2 py-0.5 text-yellow-700">{r.type}</span>
+                        <span className="text-xs text-yellow-300">Status: {r.done ? "Completed" : "Pending"}</span>
+                      </li>
+                    ))}
+                  {/* Notifications */}
+                  {calendarNotifications
+                    .filter(n => n.time === selectedDate)
+                    .map(n => (
+                      <li key={"not-"+n.id} className="flex items-center gap-2">
+                        <span className="font-semibold text-pink-400">🔔 {n.message}</span>
+                        <span className="text-xs text-pink-300">Type: {n.type}</span>
+                        <span className="text-xs text-purple-300">{n.read ? "Read" : "Unread"}</span>
                       </li>
                     ))}
                 </ul>
@@ -222,10 +742,41 @@ export default function Compliances() {
             type="file"
             accept={FILE_TYPES.map(f => f.accept).join(",")}
             className="mb-2 bg-[#16213E]/60 text-white border-[#00ADB5]"
-            onChange={handleFileUpload}
+            onChange={(e) => {
+              const files = Array.from(e.target.files || []);
+              setSelectedFiles(files);
+            }}
             disabled={uploading || USER_ROLE !== "officer"}
             multiple
           />
+          {/* Show chosen file names and explicit Upload button */}
+          {selectedFiles && selectedFiles.length > 0 && (
+            <div className="mb-2 text-sm text-[#B8C1EC]">
+              <div className="mb-1">Selected files:</div>
+              <ul className="list-disc pl-5">
+                {selectedFiles.map((f, idx) => (
+                  <li key={idx}>{f.name} ({Math.round(f.size/1024)} KB)</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="flex gap-2 items-center mb-2">
+            <button
+              type="button"
+              onClick={() => handleFileUpload(selectedFiles)}
+              disabled={uploading || USER_ROLE !== "officer" || selectedFiles.length === 0}
+              className="bg-[#00ADB5] text-black px-4 py-2 rounded font-semibold disabled:opacity-50"
+            >
+              {uploading ? `Uploading ${progress}%` : 'Upload'}
+            </button>
+            <button
+              type="button"
+              onClick={() => { setSelectedFiles([]); if (fileInput && fileInput.current) fileInput.current.value = null; }}
+              className="border border-[#B8C1EC] px-3 py-2 rounded text-sm"
+            >
+              Clear
+            </button>
+          </div>
           {uploadError && <div className="text-[#FF5722] mb-2">{uploadError}</div>}
           {uploading && (
             <div className="w-full bg-[#B8C1EC] rounded h-3 mb-2">
@@ -326,12 +877,12 @@ export default function Compliances() {
                       ))}
                     </td>
                     <td className="p-2 flex gap-2">
-                      <button className="text-[#00ADB5] hover:underline">View</button>
-                      <button className="text-[#FF5722] hover:underline">Download</button>
+                      <button onClick={() => viewDocument(doc)} className="text-[#00ADB5] hover:underline">View</button>
+                      <button onClick={() => downloadDocument(doc)} className="text-[#FF5722] hover:underline">Download</button>
                       {USER_ROLE === "officer" && (
                         <>
-                          <button className="text-[#B8C1EC] hover:underline">Edit</button>
-                          <button className="text-[#FF5722] hover:underline">Delete</button>
+                          <button onClick={() => editDocument(doc)} className="text-[#B8C1EC] hover:underline">Edit</button>
+                          <button onClick={() => deleteDocument(doc)} className="text-[#FF5722] hover:underline">Delete</button>
                         </>
                       )}
                     </td>
@@ -349,13 +900,13 @@ export default function Compliances() {
           </div>
           {/* Export Buttons */}
           <div className="flex gap-3 mt-4 justify-center">
-            <button className="bg-[#00ADB5] hover:bg-[#FF5722] text-white px-4 py-2 rounded shadow font-semibold">
+            <button onClick={() => exportCSV(filteredDocs)} className="bg-[#00ADB5] hover:bg-[#FF5722] text-white px-4 py-2 rounded shadow font-semibold">
               Export CSV
             </button>
-            <button className="bg-[#FF5722] hover:bg-[#00ADB5] text-white px-4 py-2 rounded shadow font-semibold">
+            <button onClick={() => exportXLSX(filteredDocs)} className="bg-[#FF5722] hover:bg-[#00ADB5] text-white px-4 py-2 rounded shadow font-semibold">
               Export XLSX
             </button>
-            <button className="bg-[#B8C1EC] hover:bg-[#00ADB5] text-white px-4 py-2 rounded shadow font-semibold">
+            <button onClick={() => exportPDF(filteredDocs)} className="bg-[#B8C1EC] hover:bg-[#00ADB5] text-white px-4 py-2 rounded shadow font-semibold">
               Export PDF
             </button>
           </div>
@@ -409,6 +960,36 @@ export default function Compliances() {
           text-shadow: 0 0 8px #e879f9, 0 0 16px #a78bfa;
         }
       `}</style>
+      {/* Viewer modal - lightweight and self-contained */}
+      {showViewer && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+          <div className="bg-white rounded shadow-lg max-w-5xl w-full max-h-[90vh] overflow-hidden">
+            <div className="flex items-center justify-between p-3 border-b">
+              <div className="font-semibold text-black">Viewing: {viewerName}</div>
+              <div>
+                <button className="px-3 py-1 mr-2 bg-gray-100 rounded" onClick={() => { window.open(viewerUrl, '_blank'); }}>Open in new tab</button>
+                <button className="px-3 py-1 bg-red-100 rounded" onClick={() => setShowViewer(false)}>Close</button>
+              </div>
+            </div>
+            <div className="p-3 h-[80vh] overflow-auto bg-white">
+              {viewerType === 'pdf' ? (
+                <iframe title={viewerName} src={viewerUrl} className="w-full h-full border" />
+              ) : viewerType === 'info' ? (
+                <pre className="whitespace-pre-wrap text-black">{viewerInfo}</pre>
+              ) : (
+                <div className="text-black">
+                  <p className="mb-2">Preview not available for this file type.</p>
+                  <a className="text-blue-600 underline" href={viewerUrl} target="_blank" rel="noreferrer">Download {viewerName}</a>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
+
+// simulate a calendar reminder for tomorrow
+window.dispatchEvent(new CustomEvent('calendar:updated', { detail: { test: true } }));
+// then add an optimistic reminder to the page state (for manual testing in dev only)

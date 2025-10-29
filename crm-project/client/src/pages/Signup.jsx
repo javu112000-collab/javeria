@@ -1,3 +1,4 @@
+import React from 'react';
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 
@@ -69,6 +70,7 @@ export default function Signup() {
         <input
           type="email"
           placeholder="Email"
+          autoComplete="email"
           className="w-full mb-4 px-4 py-2 rounded-xl border border-[#00ADB5] bg-[#0F3460] text-white placeholder-[#B8C1EC] focus:outline-none"
           value={email}
           onChange={(e) => setEmail(e.target.value)}
@@ -76,6 +78,7 @@ export default function Signup() {
         <input
           type="password"
           placeholder="Password"
+          autoComplete="new-password"
           className="w-full mb-4 px-4 py-2 rounded-xl border border-[#00ADB5] bg-[#0F3460] text-white placeholder-[#B8C1EC] focus:outline-none"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
@@ -83,6 +86,7 @@ export default function Signup() {
         <input
           type="password"
           placeholder="Confirm Password"
+          autoComplete="new-password"
           className="w-full mb-6 px-4 py-2 rounded-xl border border-[#00ADB5] bg-[#0F3460] text-white placeholder-[#B8C1EC] focus:outline-none"
           value={confirm}
           onChange={(e) => setConfirm(e.target.value)}

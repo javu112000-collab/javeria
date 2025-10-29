@@ -1,7 +1,25 @@
-import React, { useState, useEffect } from 'react';
+
+import React, { useState, useEffect, useRef } from 'react';
 import SearchBar from '../components/SearchBar';
 import axios from 'axios';
-import { useNavigate } from 'react-router-dom';
+import BackButton from '../components/BackButton';
+const role = localStorage.getItem('role');
+
+function LiveAlertToast({ alert, onClose }) {
+  const tRef = useRef();
+  useEffect(() => {
+    if (alert && tRef.current) {
+      setTimeout(onClose, 3800);
+    }
+  }, [alert]);
+  if (!alert) return null;
+  return (
+    <div ref={tRef} className="fixed top-6 right-6 z-50 bg-pink-500 text-white px-6 py-3 rounded-xl shadow-lg">
+      {alert}
+      <button className="ml-4 text-xs bg-white/20 px-2 py-1 rounded" onClick={onClose}>Close</button>
+    </div>
+  );
+}
 
 
 const Reminders = () => {
@@ -13,7 +31,9 @@ const Reminders = () => {
     done: false,
   });
   const [search, setSearch] = useState("");
-  const navigate = useNavigate();
+  // Use BackButton component for history-based fallback navigation
+  const [deletingId, setDeletingId] = useState(null);
+  const [liveAlert, setLiveAlert] = useState(null);
 
   const fetchReminders = async () => {
     try {
@@ -45,24 +65,36 @@ const Reminders = () => {
   };
 
     const updateStatus = async (id) => {
+      // optimistic UI: mark done locally so Delete button appears immediately for admins
+      const prev = reminders;
+      setReminders(r => r.map(item => item.id === id ? { ...item, done: true } : item));
       try {
         await axios.patch(`/api/reminders/${id}`, { done: true });
-        // Always fetch fresh reminders after update
-        const response = await axios.get('/api/reminders');
-        setReminders(response.data);
+        // optionally refresh to get server canonical data
+        // const response = await axios.get('/api/reminders');
+        // setReminders(response.data);
       } catch (err) {
         console.error('Error updating status', err);
+        // revert to previous state on failure
+        setReminders(prev);
       }
     };
 
     const deleteReminder = async (id) => {
+      if (role !== 'admin') return;
+      if (!window.confirm('Delete this reminder?')) return;
+      setDeletingId(id);
       try {
-        await axios.delete(`/api/reminders/${id}`);
-        // Always fetch fresh reminders after delete
+        const res = await axios.delete(`/api/reminders/${id}`);
+        // Refresh reminders after delete
         const response = await axios.get('/api/reminders');
         setReminders(response.data);
+        setLiveAlert('Reminder deleted');
       } catch (err) {
         console.error('Error deleting reminder', err);
+        setLiveAlert('Failed to delete reminder');
+      } finally {
+        setDeletingId(null);
       }
     };
 
@@ -78,9 +110,12 @@ const Reminders = () => {
     <div className="min-h-screen bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] p-8 text-white font-sans">
       <div className="max-w-2xl mx-auto">
         <div className="flex justify-between items-center mb-6">
-          <h2 className="text-3xl font-extrabold text-[#00ADB5] drop-shadow-lg flex items-center">
-            Reminders & Notifications
-          </h2>
+          <div className="flex items-center gap-4">
+            <h2 className="text-3xl font-extrabold text-[#00ADB5] drop-shadow-lg flex items-center">
+              Reminders & Notifications
+            </h2>
+            <BackButton className="bg-[#16213E] border border-[#00ADB5] text-[#00ADB5] px-3 py-1 rounded hover:bg-[#0f2a3a] ml-4">← Back</BackButton>
+          </div>
         </div>
         <SearchBar value={search} onChange={setSearch} placeholder="Search reminders..." />
         <div className="mb-6 glass-card border border-[#FF5722] shadow-xl rounded-2xl">
@@ -187,12 +222,15 @@ const Reminders = () => {
                     >
                       Mark Done
                     </button>
-                    <button
-                      onClick={() => deleteReminder(reminder.id)}
-                      className="text-sm bg-red-600/80 text-white px-3 py-1 rounded-lg shadow hover:bg-red-700/90 transition-all duration-150"
-                    >
-                      Delete
-                    </button>
+                      {reminder.done === true && role === 'admin' && (
+                          <button
+                            onClick={() => deleteReminder(reminder.id)}
+                            disabled={deletingId === reminder.id}
+                            className="text-sm bg-red-600/80 disabled:opacity-60 text-white px-3 py-1 rounded-lg shadow hover:bg-red-700/90 transition-all duration-150"
+                          >
+                            {deletingId === reminder.id ? 'Deleting...' : 'Delete'}
+                          </button>
+                      )}
                   </td>
                 </tr>
               ))}

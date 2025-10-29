@@ -1,7 +1,10 @@
-import React, { useState, useEffect } from "react";
-import axios from "axios";
-import { useNavigate } from "react-router-dom";
-import SearchBar from '../components/SearchBar';
+
+  import React, { useState, useEffect } from "react";
+  import axios from "axios";
+  import { useNavigate } from "react-router-dom";
+  import SearchBar from '../components/SearchBar';
+  import BackButton from '../components/BackButton';
+  const role = localStorage.getItem('role');
 
 export default function ActivityTracker() {
   const navigate = useNavigate();
@@ -13,6 +16,10 @@ export default function ActivityTracker() {
     notes: "",
     outcome: "",
   });
+  const [addingActivity, setAddingActivity] = useState(false);
+  const [serverOffline, setServerOffline] = useState(false);
+
+  const genTempId = () => `temp-${Date.now()}-${Math.random().toString(36).slice(2,7)}`;
   const [newReminder, setNewReminder] = useState({ task: "", due: "" });
   const [search, setSearch] = useState("");
 
@@ -20,6 +27,29 @@ export default function ActivityTracker() {
   useEffect(() => {
     fetchActivities();
     fetchReminders();
+    // load pending activities saved locally while server was down
+    try {
+      const pending = JSON.parse(localStorage.getItem('pendingActivities') || '[]');
+      if (Array.isArray(pending) && pending.length) {
+        // merge and dedupe pending with existing activities to avoid duplicate keys
+        setActivities(prev => {
+          const combined = [...pending, ...prev];
+          const seen = new Set();
+          const deduped = [];
+          for (const item of combined) {
+            const key = item.id || `${item.title}::${item.timestamp}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              deduped.push(item);
+            }
+          }
+          return deduped;
+        });
+        setServerOffline(true);
+      }
+    } catch (e) {
+      console.error('Failed to load pending activities', e);
+    }
   }, []);
 
   const fetchActivities = async () => {
@@ -27,8 +57,8 @@ export default function ActivityTracker() {
       const res = await axios.get("/api/activities");
       setActivities(res.data);
     } catch (err) {
-      setActivities([]);
-      console.error("Failed to fetch activities", err);
+      // Keep existing activities (don't clear optimistic/local entries) and log the error
+      console.error("Failed to fetch activities (server):", err?.response?.data || err.message || err);
     }
   };
 
@@ -37,21 +67,57 @@ export default function ActivityTracker() {
       const res = await axios.get("/api/reminders");
       setReminders(res.data);
     } catch (err) {
-      setReminders([]);
-      console.error("Failed to fetch reminders", err);
+      // Keep existing reminders and log the error
+      console.error("Failed to fetch reminders (server):", err?.response?.data || err.message || err);
     }
   };
 
   // Add activity
   const handleAddActivity = async () => {
     if (!newActivity.title || !newActivity.notes) return;
+    setAddingActivity(true);
     try {
       await axios.post("/api/activities", newActivity);
-      fetchActivities();
+      await fetchActivities();
       setNewActivity({ type: "Meeting", title: "", notes: "", outcome: "" });
     } catch (err) {
       console.error("Failed to add activity", err);
+      setServerOffline(true);
+    } finally {
+      setAddingActivity(false);
     }
+  };
+
+  // Try to sync pending activities saved in localStorage
+  const retryPending = async () => {
+    let pending = JSON.parse(localStorage.getItem('pendingActivities') || '[]');
+    if (!Array.isArray(pending) || pending.length === 0) {
+      setServerOffline(false);
+      return;
+    }
+    // Attempt to post each pending activity; iterate from last to first
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const item = pending[i];
+      try {
+        const res = await axios.post('/api/activities', {
+          type: item.type,
+          title: item.title,
+          notes: item.notes,
+          outcome: item.outcome
+        });
+        if (res && res.data) {
+          // replace local optimistic entry with server one
+          setActivities(prev => prev.map(a => a.id === item.id ? res.data : a));
+          // remove from pending
+          pending.splice(i, 1);
+        }
+      } catch (err) {
+        console.error('Retry failed for pending activity', err);
+        // leave remaining pending items in storage
+      }
+    }
+    localStorage.setItem('pendingActivities', JSON.stringify(pending));
+    if (pending.length === 0) setServerOffline(false);
   };
 
   // Add reminder
@@ -59,7 +125,7 @@ export default function ActivityTracker() {
     if (!newReminder.task || !newReminder.due) return;
     try {
       await axios.post("/api/reminders", newReminder);
-      fetchReminders();
+      await fetchReminders();
       setNewReminder({ task: "", due: "" });
     } catch (err) {
       console.error("Failed to add reminder", err);
@@ -70,7 +136,7 @@ export default function ActivityTracker() {
   const toggleReminder = async (id, done) => {
     try {
       await axios.put(`/api/reminders/${id}`, { done: !done });
-      fetchReminders();
+      await fetchReminders();
     } catch (err) {
       console.error("Failed to update reminder", err);
     }
@@ -80,7 +146,7 @@ export default function ActivityTracker() {
   const deleteReminder = async (id) => {
     try {
       await axios.delete(`/api/reminders/${id}`);
-      fetchReminders();
+      await fetchReminders();
     } catch (err) {
       console.error("Failed to delete reminder", err);
     }
@@ -102,12 +168,20 @@ export default function ActivityTracker() {
   );
 
   return (
-  <div className="min-h-screen bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] p-8 text-white">
-      <div className="max-w-2xl mx-auto">
+    <div className="min-h-screen bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] p-8 text-white">
+      <div className="max-w-6xl mx-auto">
         <div className="flex items-center justify-between mb-6">
-          <h1 className="text-2xl font-bold text-[#00ADB5] flex items-center">
-            📝 Activity Tracker & CRM Log
-          </h1>
+          <div className="flex items-center gap-4">
+              <h1 className="text-2xl font-bold text-[#00ADB5] flex items-center">
+                📝 Activity Tracker & CRM Log
+              </h1>
+              <BackButton 
+                className="bg-[#16213E] border border-[#00ADB5] text-[#00ADB5] px-3 py-1 rounded hover:bg-[#0f2a3a] ml-4"
+                onClick={() => navigate(-1)}
+              >
+                ← Back
+              </BackButton>
+            </div>
         </div>
 
         <div className="max-w-2xl mx-auto">
@@ -149,9 +223,10 @@ export default function ActivityTracker() {
             />
             <button
               onClick={handleAddActivity}
-              className="bg-[#00ADB5] hover:bg-[#FF5722] text-white px-6 py-2 rounded-full font-bold shadow transition w-full md:w-auto"
+              disabled={addingActivity}
+              className={`bg-[#00ADB5] hover:bg-[#FF5722] text-white px-6 py-2 rounded-full font-bold shadow transition w-full md:w-auto ${addingActivity ? 'opacity-60 cursor-not-allowed' : ''}`}
             >
-              Add Activity
+              {addingActivity ? 'Adding…' : 'Add Activity'}
             </button>
           </section>
 
@@ -162,8 +237,9 @@ export default function ActivityTracker() {
               {activities.length === 0 && (
                 <div className="text-gray-400 text-center">No activities logged yet.</div>
               )}
-              {activities.map(a => (
-                <div key={a.id} className="rounded-xl shadow p-4 border-l-4 border-[#00ADB5] bg-[#16213E]/60 text-white">
+              {activities.map((a, idx) => (
+                // use a stable key: prefer server id, fallback to generated id or a hash of title+timestamp
+                <div key={a.id ?? a.idTemp ?? `${(a.title||'')}-${(a.timestamp||'')}-${idx}` } className="rounded-xl shadow p-4 border-l-4 border-[#00ADB5] bg-[#16213E]/60 text-white">
                   <div className="flex justify-between items-center mb-1">
                     <span className="font-semibold text-[#00ADB5]">{a.type}: {a.title}</span>
                     <span className="text-xs text-[#B8C1EC]">{a.timestamp}</span>
@@ -205,8 +281,8 @@ export default function ActivityTracker() {
               {reminders.length === 0 && (
                 <li className="text-[#B8C1EC] py-2 text-center">No reminders set.</li>
               )}
-              {reminders.map(r => (
-                <li key={r.id} className="flex items-center justify-between py-2">
+              {reminders.map((r, idx) => (
+                <li key={r.id ?? `reminder-${idx}`} className="flex items-center justify-between py-2">
                   <div>
                     <input
                       type="checkbox"
@@ -221,12 +297,14 @@ export default function ActivityTracker() {
                       Due: {r.due}
                     </span>
                   </div>
-                  <button
-                    onClick={() => deleteReminder(r.id)}
-                    className="text-[#FF5722] hover:underline text-xs"
-                  >
-                    Delete
-                  </button>
+                  {role === 'admin' && (
+                    <button
+                      onClick={() => deleteReminder(r.id)}
+                      className="text-[#FF5722] hover:underline text-xs"
+                    >
+                      Delete
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>

@@ -1,12 +1,15 @@
 // client/src/pages/ESGReports.jsx
 
 import React, { useState, useEffect } from "react";
+import PropTypes from 'prop-types';
 import Papa from "papaparse";
 import jsPDF from "jspdf";
-import "jspdf-autotable";
+import autoTable from "jspdf-autotable";
 import { useNavigate } from "react-router-dom";
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip as RechartsTooltip, Cell } from "recharts";
 import Modal from "../components/Modal";
+import PDFViewer from "../components/PDFViewer";
+import { API_BASE_URL, getFileUrl } from "../config/api";
 
 const MAX_FILE_SIZE_MB = 10;
 const ALLOWED_TYPES = ["application/pdf"];
@@ -15,6 +18,9 @@ const ALLOWED_TYPES = ["application/pdf"];
 
 const Reports = () => {
   const [editingId, setEditingId] = useState(null);
+  const goBack = () => {
+    try { window.history.length > 1 ? navigate(-1) : navigate('/dashboard'); } catch (e) { navigate('/dashboard'); }
+  };
   const [editReport, setEditReport] = useState({ company: '', year: '', metrics: '', summary: '' });
   const [updateStatus, setUpdateStatus] = useState('');
 
@@ -60,6 +66,8 @@ const Reports = () => {
   const navigate = useNavigate();
   const [reports, setReports] = useState([]);
   const [selectedFile, setSelectedFile] = useState(null);
+  const [viewUrl, setViewUrl] = useState(null);
+  const [viewOpen, setViewOpen] = useState(false);
   const [filter, setFilter] = useState("all");
   const [uploadStatus, setUploadStatus] = useState("");
   const [search, setSearch] = useState("");
@@ -75,11 +83,7 @@ const Reports = () => {
     try {
       const res = await fetch("/api/reports");
       const data = await res.json();
-      // Add fileUrl for preview/download
-      setReports(data.map(r => ({
-        ...r,
-        fileUrl: r.filename ? `http://localhost:5000/uploads/${r.filename}` : null
-      })));
+      setReports(data);
     } catch (err) {
       console.error("Failed to fetch reports", err);
     }
@@ -111,20 +115,48 @@ const Reports = () => {
       setError("No file selected.");
       return;
     }
+    
     const formData = new FormData();
     formData.append("file", selectedFile);
 
-    const response = await fetch("http://localhost:5000/api/upload", {
-      method: "POST",
-      body: formData,
-    });
-    const result = await response.json();
-    if (result.ok) {
-      setUploadedFile(result);
+    try {
+      setUploadStatus("Uploading...");
       setError("");
-      fetchReports();
-    } else {
-      setError(result.message || "Upload failed.");
+      
+      const response = await fetch("/api/upload", {
+        method: "POST",
+        headers: {
+          'Accept': 'application/json',
+        },
+        body: formData,
+      });
+      
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+      }
+      
+      const result = await response.json();
+      if (result.ok) {
+        setUploadStatus("Upload successful!");
+        setUploadedFile(result);
+        await fetchReports();
+        // Notify other parts of the app (Analytics) that reports were updated/uploaded
+        try {
+          window.dispatchEvent(new CustomEvent('reports:uploaded', { detail: result }));
+        } catch (e) {
+          // no-op if browser doesn't support CustomEvent
+        }
+      } else {
+        throw new Error(result.message || "Upload failed");
+      }
+    } catch (err) {
+      console.error("Upload failed:", err);
+      setError(err.message || "Upload failed. Please try again.");
+      setUploadStatus("");
+    } finally {
+      setTimeout(() => {
+        setUploadStatus("");
+      }, 3000);
     }
   };
 
@@ -146,7 +178,7 @@ const Reports = () => {
     console.log("exportToPDF called");
     const doc = new jsPDF();
     doc.text("ESG Report Summary", 14, 16);
-    doc.autoTable({
+    autoTable(doc, {
       head: [["Company", "Year", "Standard", "Status", "Timestamp"]],
       body: reports.map((r) => [
         r.company,
@@ -190,7 +222,7 @@ const Reports = () => {
     });
 
   // --- Analytics UI Components ---
-  function LinkedReportGraph({ reports }) {
+  const LinkedReportGraph = ({ reports }) => {
     // Define a color palette for non-null bars
     const vibrantColors = [
       "#00ADB5", // teal
@@ -241,9 +273,18 @@ const Reports = () => {
         </ResponsiveContainer>
       </div>
     );
-  }
+  };
 
-  function BenchmarkModal({ open, onClose, benchmarks }) {
+  LinkedReportGraph.propTypes = {
+    reports: PropTypes.arrayOf(
+      PropTypes.shape({
+        company: PropTypes.string,
+        score: PropTypes.number
+      })
+    ).isRequired
+  };
+
+  const BenchmarkModal = ({ open, onClose, benchmarks }) => {
     if (!open) return null;
     return (
       <Modal onClose={onClose}>
@@ -274,9 +315,21 @@ const Reports = () => {
         </button>
       </Modal>
     );
-  }
+  };
 
-  function CompanyReportSummary({ summary }) {
+  BenchmarkModal.propTypes = {
+    open: PropTypes.bool.isRequired,
+    onClose: PropTypes.func.isRequired,
+    benchmarks: PropTypes.arrayOf(
+      PropTypes.shape({
+        company: PropTypes.string,
+        score: PropTypes.number,
+        peerAvg: PropTypes.number
+      })
+    ).isRequired
+  };
+
+  const CompanyReportSummary = ({ summary }) => {
     return (
       <div className="glass-card mb-8 border-t-4 border-purple-500">
         <h2 className="text-xl font-bold mb-4 text-purple-400">Company Report Summary</h2>
@@ -285,7 +338,15 @@ const Reports = () => {
         <div className="text-purple-200 mb-2">Summary: <span className="font-bold">{summary.text}</span></div>
       </div>
     );
-  }
+  };
+
+  CompanyReportSummary.propTypes = {
+    summary: PropTypes.shape({
+      company: PropTypes.string,
+      metrics: PropTypes.arrayOf(PropTypes.string),
+      text: PropTypes.string
+    }).isRequired
+  };
 
   // Example analytics data (replace with real data as needed)
   const linkedReports = reports.map(r => ({
@@ -307,9 +368,8 @@ const Reports = () => {
   <div className="min-h-screen bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] p-8 text-white font-sans flex flex-col items-center">
       {/* Page Title */}
       <div className="flex items-center justify-between mb-8 w-full max-w-3xl mx-auto">
-        <h1 className="text-4xl font-extrabold text-[#00ADB5] drop-shadow-lg flex items-center tracking-tight">
-          📄 ESG Report Management
-        </h1>
+          <h1 className="text-4xl font-extrabold text-[#00ADB5] drop-shadow-lg flex items-center tracking-tight">📄 ESG Report Management</h1>
+          <button onClick={goBack} className="bg-[#16213E] border border-[#00ADB5] text-[#00ADB5] px-3 py-1 rounded hover:bg-[#0f2a3a]">← Back</button>
       </div>
 
       {/* Upload Section */}
@@ -358,7 +418,7 @@ const Reports = () => {
             <div className="mt-4">
               <p className="text-sm text-purple-200">Uploaded: {uploadedFile.originalname}</p>
               <a
-                href={`http://localhost:5000/uploads/${uploadedFile.filename}`}
+                href={getFileUrl(uploadedFile.filename)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-sm text-cyan-400 underline"
@@ -366,13 +426,12 @@ const Reports = () => {
                 View PDF
               </a>
               <br />
-              <embed
-                src={`http://localhost:5000/uploads/${uploadedFile.filename}`}
-                width="100%"
-                height="180px"
-                type="application/pdf"
-                className="rounded border mt-2"
-              />
+              <div className="h-[180px] mt-2 border border-[#00ADB5]/20 rounded">
+                <PDFViewer
+                  url={getFileUrl(uploadedFile.filename)}
+                  className="h-full"
+                />
+              </div>
             </div>
           )}
         </div>
@@ -417,6 +476,29 @@ const Reports = () => {
             className="bg-gradient-to-r from-[#FF5722] to-[#00ADB5] hover:from-[#FF5722] hover:to-[#00ADB5] px-4 py-2 rounded-full font-semibold shadow transition text-white"
           >
             Export PDF
+          </button>
+          <button
+            onClick={async () => {
+              try {
+                const res = await fetch('/api/reports/analyze-all', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+                const json = await res.json();
+                if (res.ok) {
+                  // refresh list
+                  await fetchReports();
+                  // notify analytics to re-process
+                  window.dispatchEvent(new CustomEvent('reports:uploaded', { detail: { reanalyzed: true } }));
+                  alert('Re-analysis completed');
+                } else {
+                  alert('Re-analysis failed: ' + (json && json.error));
+                }
+              } catch (e) {
+                console.error('Re-analysis error', e);
+                alert('Re-analysis error: ' + e.message);
+              }
+            }}
+            className="bg-[#16213E] border border-[#00ADB5] text-[#00ADB5] px-4 py-2 rounded-full font-semibold shadow transition ml-2"
+          >
+            Re-analyze All
           </button>
         </div>
       </section>
@@ -480,16 +562,15 @@ const Reports = () => {
                     Submitted on: {report.timestamp}
                   </div>
                   <div className="mt-2 mb-3 flex justify-center">
-                    {report.fileUrl ? (
-                      <embed
-                        src={report.fileUrl}
-                        type="application/pdf"
-                        width="100%"
-                        height="180px"
-                        className="rounded border"
-                      />
+                    {report.filename ? (
+                      <div className="h-[180px] w-full border border-[#00ADB5]/20 rounded">
+                        <PDFViewer
+                          url={getFileUrl(report.filename)}
+                          className="h-full"
+                        />
+                      </div>
                     ) : (
-                      <div className="bg-[#16213E]/40 text-[#B8C1EC] rounded p-4 text-center text-xs">
+                      <div className="bg-[#16213E]/40 text-[#B8C1EC] rounded p-4 text-center text-xs h-[180px] w-full flex items-center justify-center">
                         PDF preview not available.
                       </div>
                     )}
@@ -541,29 +622,36 @@ const Reports = () => {
                     Submitted on: {report.timestamp}
                   </div>
                   <div className="mt-2 mb-3 flex justify-center">
-                    {report.fileUrl ? (
-                      <embed
-                        src={report.fileUrl}
-                        type="application/pdf"
-                        width="100%"
-                        height="180px"
-                        className="rounded border"
-                      />
+                    {report.filename ? (
+                          <div className="h-[180px] w-full border border-[#00ADB5]/20 rounded">
+                            <PDFViewer
+                              url={getFileUrl(report.filename)}
+                              className="h-full"
+                            />
+                          </div>
                     ) : (
-                      <div className="bg-[#16213E]/40 text-[#B8C1EC] rounded p-4 text-center text-xs">
+                      <div className="bg-[#16213E]/40 text-[#B8C1EC] rounded p-4 text-center text-xs h-[180px] w-full flex items-center justify-center">
                         PDF preview not available.
                       </div>
                     )}
                   </div>
                   <div className="flex gap-4 mt-auto justify-center">
-                    {report.fileUrl && (
-                      <a
-                        href={report.fileUrl}
-                        download={report.filename}
-                        className="bg-gradient-to-r from-[#00ADB5] to-[#FF5722] hover:from-[#00ADB5] hover:to-[#FF5722] text-white px-6 py-2 rounded-full text-base font-bold shadow-lg transition"
-                      >
-                        Download
-                      </a>
+                    {report.filename && (
+                      <>
+                        <a
+                          href={getFileUrl(report.filename)}
+                          download={report.filename}
+                          className="bg-gradient-to-r from-[#00ADB5] to-[#FF5722] hover:from-[#00ADB5] hover:to-[#FF5722] text-white px-6 py-2 rounded-full text-base font-bold shadow-lg transition"
+                        >
+                          Download
+                        </a>
+                        <button
+                          onClick={() => { setViewUrl(getFileUrl(report.filename)); setViewOpen(true); }}
+                          className="bg-[#16213E] border border-[#00ADB5] text-[#00ADB5] px-6 py-2 rounded-full text-base font-bold shadow-lg transition"
+                        >
+                          View
+                        </button>
+                      </>
                     )}
                     <button
                       className="bg-gradient-to-r from-yellow-400 to-orange-500 text-white px-6 py-2 rounded-full text-base font-bold shadow-lg transition"
@@ -591,6 +679,15 @@ const Reports = () => {
       <BenchmarkModal open={benchmarkOpen} onClose={() => setBenchmarkOpen(false)} benchmarks={benchmarks} />
 
       <CompanyReportSummary summary={companySummary} />
+
+      {/* View PDF Modal */}
+      {viewOpen && (
+        <Modal onClose={() => { setViewOpen(false); setViewUrl(null); }}>
+          <div className="w-full h-[80vh]">
+            <PDFViewer url={viewUrl} className="h-full" />
+          </div>
+        </Modal>
+      )}
 
       <style>{`
         .glass-card {

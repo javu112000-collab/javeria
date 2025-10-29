@@ -3,9 +3,11 @@ import {
   BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, XAxis, YAxis, Tooltip as RechartsTooltip, ResponsiveContainer
 } from "recharts";
 import Papa from "papaparse";
+import * as XLSX from "xlsx";
 import jsPDF from "jspdf";
 import "jspdf-autotable";
 import { useNavigate } from "react-router-dom";
+import BackButton from '../components/BackButton';
 import axios from "axios";
 
 const PALETTE = {
@@ -106,8 +108,105 @@ export default function Analytics({ search = "" }) {
     }
   };
 
+  // Fetch reports and convert them into analytics-friendly performance entries
+  const fetchReportsForAnalytics = async () => {
+    try {
+      const res = await axios.get('/api/reports');
+      const reports = Array.isArray(res.data) ? res.data : (res.data.rows || []);
+      if (!reports || reports.length === 0) return;
+
+      // Map reports into performance rows the analytics module understands
+      const extractNumberFromText = (text) => {
+        if (!text) return NaN;
+        // Prefer percent-style numbers (e.g., '85%')
+        const pct = text.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
+        if (pct) return Number(pct[1]);
+        // Look for explicit 'ESG Score: 85' or similar
+  const esgMatch = text.match(/ESG\s*(Score|Rating)?\s*[:-]?\s*(\d+(?:\.\d+)?)/i);
+        if (esgMatch) return Number(esgMatch[2]);
+        // Fallback: first standalone number
+        const num = text.match(/(\d{1,3}(?:\.\d+)?)/);
+        if (num) return Number(num[1]);
+        return NaN;
+      };
+
+      const perf = reports.map(r => {
+        const name = r.company || r.originalname || r.title || 'Unknown';
+        // Try common numeric fields first
+        const rawScore = r.esg_score ?? r.esg ?? r.score ?? r.value ?? null;
+        let score = NaN;
+        if (rawScore !== null && rawScore !== undefined && rawScore !== '') {
+          const n = Number(rawScore);
+          if (!isNaN(n)) score = n;
+        }
+
+        // If no explicit numeric score, try to extract from summary or originalname
+        if (isNaN(score)) {
+          score = extractNumberFromText(r.summary || r.metrics || r.originalname || r.company || '');
+        }
+
+        // Final fallback
+        if (isNaN(score)) score = 75;
+
+        const metrics = r.metrics || '';
+        // If metrics is a long text, try to pick first known ESG category
+        let category = 'General';
+        if (metrics && metrics.indexOf(',') !== -1) category = metrics.split(',')[0].trim();
+        else {
+          const catMatch = (r.summary || r.metrics || '').match(/(Environment|Social|Governance)/i);
+          if (catMatch) category = catMatch[1];
+        }
+
+        const uploadedAt = r.uploaded_at || r.timestamp || r.created_at || null;
+        const date = uploadedAt ? new Date(uploadedAt) : null;
+        const risk = score < 70 ? 'High' : score < 85 ? 'Medium' : 'Low';
+        const region = r.region || 'Unknown';
+        return { name, score, category, risk, region, date };
+      });
+
+      // Apply mapped data locally and persist to analytics backend so charts update
+      setPerformance(perf);
+      // Build a minimal payload for analytics storage
+      const payload = {
+        performance: perf,
+        risk: perf.reduce((acc, p) => { acc[p.risk] = (acc[p.risk] || 0) + 1; return acc; }, {}),
+        trend: [],
+        kpi: {
+          totalCompanies: Array.from(new Set(perf.map(p => p.name))).length,
+          avgEsg: Math.round((perf.reduce((s, p) => s + (p.score || 0), 0) / (perf.length || 1)))
+        },
+        companies: Array.from(new Set(perf.map(p => p.name))).map(n => ({ id: n, name: n }))
+      };
+
+      // Best-effort: push derived analytics back to the server
+      try {
+        await handleSaveAnalytics(payload);
+      } catch (e) {
+        console.warn('Failed to persist reports-derived analytics', e);
+      }
+    } catch (err) {
+      console.error('Failed to fetch reports for analytics', err);
+    }
+  };
+
   useEffect(() => {
+    // Load server-stored analytics and also derive analytics from existing reports
     fetchAnalytics();
+    try {
+      fetchReportsForAnalytics();
+    } catch (e) {
+      console.warn('fetchReportsForAnalytics failed on mount', e);
+    }
+  }, []);
+
+  // Listen for uploaded reports and re-run report -> analytics conversion
+  useEffect(() => {
+    const handler = (e) => {
+      // optional: inspect e.detail
+      fetchReportsForAnalytics();
+    };
+    window.addEventListener('reports:uploaded', handler);
+    return () => window.removeEventListener('reports:uploaded', handler);
   }, []);
 
   // Auto-refresh logic
@@ -224,13 +323,124 @@ export default function Analytics({ search = "" }) {
     }
   };
 
+  // Parse uploaded file (CSV or XLSX) and compute analytics
+  const processUploadedData = (rows) => {
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    // Normalize rows into performance items
+    const perf = rows.map((r, i) => {
+      // lower-case keys access helper
+      const mapKey = (keys) => {
+        for (const k of keys) {
+          if (r[k] !== undefined) return r[k];
+          const low = Object.keys(r).find(x => x.toLowerCase() === k.toLowerCase());
+          if (low) return r[low];
+        }
+        return undefined;
+      };
+      const name = mapKey(['name', 'department', 'company']) || `Row ${i+1}`;
+      const scoreRaw = mapKey(['score', 'esg_score', 'value']) || 0;
+      const score = Number(scoreRaw) || 0;
+      const category = mapKey(['category', 'esg', 'type']) || 'Unknown';
+      const riskField = mapKey(['risk', 'risk_level', 'risklevel']);
+      const risk = riskField || (score < 70 ? 'High' : score < 85 ? 'Medium' : 'Low');
+      const region = mapKey(['region', 'area']) || 'Unknown';
+      const dateVal = mapKey(['date', 'timestamp', 'period']) || null;
+      let date = null;
+      if (dateVal) {
+        const d = new Date(dateVal);
+        if (!isNaN(d)) date = d;
+      }
+      return { name, score, category, risk, region, date };
+    });
+
+    setPerformance(perf);
+
+    // Risk aggregation
+    const riskCounts = perf.reduce((acc, p) => {
+      acc[p.risk] = (acc[p.risk] || 0) + 1;
+      return acc;
+    }, {});
+    const total = perf.length || 1;
+    const riskArr = Object.keys(riskCounts).map(k => ({ risk: k, count: riskCounts[k], percent: Math.round((riskCounts[k]/total)*100) }));
+    setRisk(riskArr);
+
+    // Trend aggregation by month (use score average per month)
+    const trendMap = {};
+    perf.forEach(p => {
+      const key = p.date ? `${p.date.getFullYear()}-${String(p.date.getMonth()+1).padStart(2,'0')}` : 'no-date';
+      if (!trendMap[key]) trendMap[key] = { sum: 0, count: 0 };
+      trendMap[key].sum += p.score;
+      trendMap[key].count += 1;
+    });
+    const trendArr = Object.keys(trendMap).sort().map(k => ({ period: k === 'no-date' ? 'Unknown' : k, value: Math.round(trendMap[k].sum / trendMap[k].count) }));
+    setTrend(trendArr.length ? trendArr : sampleTrend);
+
+    // KPI calculations
+  const uniqueCompanies = Array.from(new Set(perf.map(p => p.name)));
+  // populate companies in the select (simple objects with name/id)
+  setCompanies(uniqueCompanies.map(name => ({ id: name, name })));
+    const avgEsg = Math.round((perf.reduce((s, p) => s + p.score, 0) / (perf.length || 1)));
+    const highRisk = perf.filter(p => p.risk === 'High').length;
+    const now = new Date();
+    const reportsThisMonth = perf.filter(p => p.date && p.date.getFullYear() === now.getFullYear() && p.date.getMonth() === now.getMonth()).length;
+    const newKpi = {
+      totalCompanies: uniqueCompanies.length,
+      avgEsg,
+      highRisk,
+      reportsThisMonth,
+      yoyChange: kpi.yoyChange || 0,
+      momChange: kpi.momChange || 0,
+    };
+    setKpi(newKpi);
+
+    // clear filters so uploaded data is visible immediately
+    setCompanyFilter('');
+    setCategoryFilter('');
+    setRegionFilter('');
+
+    // update last sync so UI shows recent update
+    setLastSync(new Date());
+
+    // Save to backend (best-effort)
+    handleSaveAnalytics({ performance: perf, risk: riskArr, trend: trendArr, kpi: newKpi, companies: uniqueCompanies });
+    logActivity('Uploaded analytics data and updated dashboard');
+  };
+
+  const handleFileUpload = (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const name = file.name || '';
+    if (name.toLowerCase().endsWith('.csv')) {
+      Papa.parse(file, {
+        header: true,
+        skipEmptyLines: true,
+        complete: (results) => {
+          processUploadedData(results.data || []);
+        },
+      });
+    } else {
+      const reader = new FileReader();
+      reader.onload = (evt) => {
+        const data = new Uint8Array(evt.target.result);
+        const workbook = XLSX.read(data, { type: 'array' });
+        const sheet = workbook.Sheets[workbook.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(sheet, { defval: null });
+        processUploadedData(rows || []);
+      };
+      reader.readAsArrayBuffer(file);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] p-0 md:p-8 text-white">
       <div className="relative z-10 max-w-7xl mx-auto flex flex-col gap-12">
         <header className="mb-8 flex items-center justify-between w-full">
-          <h1 className="text-4xl font-extrabold tracking-wide text-[#00ADB5] drop-shadow">
-            Analytics Dashboard
-          </h1>
+          <div className="flex items-center gap-4">
+            <h1 className="text-4xl font-extrabold tracking-wide text-[#00ADB5] drop-shadow">
+              Analytics Dashboard
+            </h1>
+            <BackButton className="bg-[#16213E] border border-[#00ADB5] text-[#00ADB5] px-3 py-1 rounded hover:bg-[#0f2a3a] ml-4">← Back</BackButton>
+          </div>
         </header>
 
         {/* KPI Summary Cards */}
@@ -338,6 +548,11 @@ export default function Analytics({ search = "" }) {
             >
               Export PDF
             </button>
+            {/* Upload analytics data */}
+            <label className="flex items-center bg-[#6EE7B7]/10 border border-[#00ADB5] text-[#00ADB5] px-4 py-2 rounded cursor-pointer hover:bg-[#6EE7B7]/20">
+              <input type="file" accept=".csv,.xlsx,.xls" onChange={handleFileUpload} className="hidden" />
+              <span className="font-semibold">Upload Data</span>
+            </label>
           </div>
         </section>
 

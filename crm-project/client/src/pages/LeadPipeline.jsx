@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { DragDropContext, Droppable, Draggable } from "@hello-pangea/dnd";
 import confetti from "canvas-confetti";
-import { useNavigate } from "react-router-dom";
 import * as XLSX from "xlsx";
+import { useSearch } from "../components/SearchContext";
 
 // Statuses and their color tags
 const STATUS = [
@@ -12,8 +12,7 @@ const STATUS = [
   { key: "archived", label: "Archived", color: "bg-red-400", icon: "🔴" },
 ];
 
-// Sample users for assignment
-const USERS = ["Evan Morales", "Kenneth Osborne", "Ava Carter"];
+// Remove hardcoded USERS. We'll fetch real users from backend.
 
 // Initial pipeline data
 const initialPipeline = {
@@ -23,26 +22,98 @@ const initialPipeline = {
   archived: [],
 };
 
+const API_BASE = process.env.REACT_APP_API_BASE || (window.location.hostname === 'localhost' ? 'http://127.0.0.1:5000' : '');
+
 export default function LeadPipeline() {
+  const themeColor = localStorage.getItem('themeColor') || '#00ADB5';
+  // Helper: convert hex to rgba for CSS var usage
+  const hexToRgba = (hex, alpha = 1) => {
+    const h = (hex || '#00ADB5').replace('#','');
+    const bigint = parseInt(h.length === 3 ? h.split('').map(c=>c+c).join('') : h, 16);
+    const r = (bigint >> 16) & 255;
+    const g = (bigint >> 8) & 255;
+    const b = bigint & 255;
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  };
+  // Back navigation for the top-right back button
+  function goBack() {
+    // Use native history to avoid requiring Router context
+    try {
+      window.history.back();
+    } catch (e) {
+      // fall back to no-op if something goes wrong
+      console.warn('Back navigation failed', e);
+    }
+  }
+  // Helper: sync pipeline state from leadsData
+  function syncPipelineFromLeads(leads) {
+    const newPipeline = {
+      lead: [],
+      contacted: [],
+      client: [],
+      archived: [],
+    };
+    leads.forEach(lead => {
+      const status = lead.status || 'lead';
+      if (newPipeline[status]) {
+        newPipeline[status].push(lead);
+      }
+    });
+    setPipeline(newPipeline);
+  }
+  // Normalize leads payloads from backend or other sources to always be an array
+  function normalizeLeads(data) {
+    if (Array.isArray(data)) return data;
+    if (!data) return [];
+    // support common shapes: { processed: [...] } or { rows: [...] }
+    if (Array.isArray(data.processed)) return data.processed;
+    if (Array.isArray(data.rows)) return data.rows;
+    // fallback: if object looks like a single lead, wrap it
+    if (typeof data === 'object') return [data];
+    return [];
+  }
   const [pipeline, setPipeline] = useState(initialPipeline);
   const [assignModal, setAssignModal] = useState({ open: false, card: null, status: null });
   const [drawer, setDrawer] = useState({ open: false, card: null, status: null });
   const [customStages, setCustomStages] = useState(STATUS);
   const [leadsData, setLeads] = useState([]);
-  const [usersToDivide, setUsersToDivide] = useState(USERS);
+  const [usersToDivide, setUsersToDivide] = useState([]); // Will be set from backend
   const [isFinalAssigned, setIsFinalAssigned] = useState(false);
-  const [searchTerm, setSearchTerm] = useState("");
-  const navigate = useNavigate();
-  const role = localStorage.getItem("role"); // Add this line to get role
-  const username = localStorage.getItem("username");
+  const { searchTerm, setSearchTerm, globalResults, isGlobalSearching } = useSearch();
+  const userId = localStorage.getItem('userId');
+  const role = localStorage.getItem('role');
+  const username = localStorage.getItem('username') || '';
+  const [hasUploadedFile, setHasUploadedFile] = useState(false);
 
   // Fetch leads from backend when component mounts
   useEffect(() => {
-    fetch("/api/leads") // Replace with your actual backend endpoint
+    const fetchUrl = role === 'admin' 
+      ? 'http://127.0.0.1:5000/api/leads?role=admin'
+      : `http://127.0.0.1:5000/api/leads?username=${userId}&role=${role}`;
+
+    fetch(fetchUrl)
       .then(res => res.json())
-      .then(data => setLeads(data))
+      .then(data => {
+        const arr = normalizeLeads(data);
+        setLeads(arr);
+        syncPipelineFromLeads(arr);
+      })
       .catch(err => console.error("Failed to fetch leads:", err));
-  }, []);
+
+    // Fetch users for assignment
+    fetch("http://127.0.0.1:5000/api/users")
+      .then(res => res.json())
+      .then(users => {
+        const assignUsers = users
+          .filter(u => u.role !== 'admin')
+          .map(u => ({
+            id: u.id,
+            label: u.name || u.username || u.email
+          }));
+        setUsersToDivide(assignUsers);
+      })
+      .catch(err => console.error("Failed to fetch users:", err));
+  }, [userId, role]); // re-fetch when identity changes
 
   // Drag and drop handler
   function onDragEnd(result) {
@@ -62,78 +133,12 @@ export default function LeadPipeline() {
     });
 
     // Confetti when moved to Client
-
-  // ...other functions (handleFileUpload, divideLeads, assignUploadedLead, etc.)...
-
-  return (
-    <div className="min-h-screen bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] p-8 text-white">
-      <div className="max-w-5xl mx-auto">
-        <div className="mb-8">
-          <input
-            type="file"
-            accept=".xlsx,.xls"
-            onChange={handleFileUpload}
-            className="mb-4"
-          />
-          {/* Auto-assign leads equally among users */}
-          <button
-            onClick={divideLeads}
-            className="bg-blue-600 text-white px-4 py-2 rounded shadow hover:bg-blue-700 mr-4"
-          >
-            Auto-Assign Equally
-          </button>
-        </div>
-        {/* Uploaded leads table with manual assignment */}
-        {leadsData.length > 0 && (
-          <div className="mb-8">
-            <h3 className="text-xl font-bold mb-4 text-[#00ADB5]">Uploaded Leads</h3>
-            <table className="min-w-full text-sm rounded-xl overflow-hidden shadow-xl glass-table">
-              <thead>
-                <tr className="bg-gradient-to-r from-[#23234e] via-[#1a1a2e] to-[#16213e] text-[#00ADB5] font-bold text-base">
-                  <th className="py-2 px-3">Name</th>
-                  <th className="py-2 px-3">Company</th>
-                  <th className="py-2 px-3">Status</th>
-                  <th className="py-2 px-3">Owner</th>
-                  <th className="py-2 px-3">Manual Assign</th>
-                </tr>
-              </thead>
-              <tbody>
-                {leadsData.map((lead, idx) => (
-                  <tr key={idx} className="border-t">
-                    <td className="py-2 px-3">{lead.name}</td>
-                    <td className="py-2 px-3">{lead.company || '-'}</td>
-                    <td className="py-2 px-3">{lead.status || '-'}</td>
-                    <td className="py-2 px-3">{lead.owner || '-'}</td>
-                    <td className="py-2 px-3">
-                      <select
-                        value={lead.owner || ''}
-                        onChange={e => assignUploadedLead(idx, e.target.value)}
-                        className="p-2 rounded bg-white/10 text-white border border-blue-700 focus:outline-none"
-                      >
-                        <option value="">Select User</option>
-                        {usersToDivide.map(user => (
-                          <option key={user} value={user}>{user}</option>
-                        ))}
-                      </select>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-        {/* ...existing code... */}
-      </div>
-    </div>
-  );
     if (destination.droppableId === "client") {
       confetti({ particleCount: 80, spread: 70, origin: { y: 0.6 } });
       const audio = new Audio("https://assets.mixkit.co/sfx/preview/mixkit-bell-notification-933.mp3");
       audio.play();
     }
   }
-
-  // Assign owner handler
   function assignOwner(user) {
     const { card, status } = assignModal;
     setPipeline((prev) => ({
@@ -146,36 +151,70 @@ export default function LeadPipeline() {
   }
 
   // Divide leads equally among users (round-robin)
-  function divideLeads() {
+  async function divideLeads() {
     if (!leadsData.length || !usersToDivide.length) return;
-    const divided = leadsData.map((lead, idx) => ({
-      ...lead,
-      owner: usersToDivide[idx % usersToDivide.length],
-    }));
-    setLeads(divided);
-    // Also update pipeline state so leads appear in correct columns
-    const newPipeline = {
-      lead: [],
-      contacted: [],
-      client: [],
-      archived: [],
-    };
-    divided.forEach(lead => {
-      const status = lead.status || 'lead';
-      if (newPipeline[status]) {
-        newPipeline[status].push(lead);
-      }
+
+    // Build UI-only items with temporary local ids, but do NOT include those ids in the server payload
+    const uiLeads = leadsData.map((lead, idx) => {
+      const user = usersToDivide[idx % usersToDivide.length];
+      return {
+        ...lead,
+        _tmpId: lead.id || `tmp_${Date.now()}_${idx}`, // UI-only temporary id
+        owner: user.id,
+        status: 'lead'
+      };
     });
-    setPipeline(newPipeline);
+
+    // Create payload for server: omit any client-only id fields
+    const divided = uiLeads.map(l => {
+      const { _tmpId, id, ...rest } = l;
+      // only include id if it's a valid integer (updates); otherwise omit so DB inserts a new row
+      if (Number.isInteger(Number(id))) return { id: Number(id), ...rest };
+      return { ...rest };
+    });
+
+    // optimistic update
+    const optimistic = normalizeLeads(uiLeads); // keep temp ids for UI
+    setLeads(optimistic);
+    syncPipelineFromLeads(optimistic);
+
+    try {
+      const url = `${API_BASE || ''}/api/leads/bulk-update`;
+      const res = await fetch(url, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ leads: divided }),
+      });
+      const text = await res.text();
+      let body;
+      try { body = text ? JSON.parse(text) : []; } catch (e) { body = text; }
+
+      if (!res.ok) {
+        console.error('bulk-update response error', res.status, body);
+        await fetchLeads();
+        throw new Error(`bulk-update failed ${res.status}: ${JSON.stringify(body)}`);
+      }
+
+      // reconcile: server returned authoritative rows (with real ids) — replace UI temp rows
+      // merge server rows into UI: fetch authoritative list
+      await fetchLeads();
+      return body;
+    } catch (err) {
+      console.error('bulk-update error:', err);
+      await fetchLeads();
+      return null;
+    }
   }
 
   // Manually assign a lead to a user
   function assignUploadedLead(idx, user) {
-    setLeads(leadsData =>
-      leadsData.map((lead, i) =>
+    setLeads(leadsData => {
+      const updated = leadsData.map((lead, i) =>
         i === idx ? { ...lead, owner: user } : lead
-      )
-    );
+      );
+      syncPipelineFromLeads(updated);
+      return updated;
+    });
   }
 
   // Final assign handler (simulate saving to backend or confirming assignment)
@@ -220,85 +259,192 @@ export default function LeadPipeline() {
       const workbook = XLSX.read(data, { type: "array" });
       const sheetName = workbook.SheetNames[0];
       const sheet = workbook.Sheets[sheetName];
-      const leads = XLSX.utils.sheet_to_json(sheet);
-      setLeads(leads);
+      let leads = XLSX.utils.sheet_to_json(sheet);
+      // Ensure every imported lead has a unique id
+      leads = leads.map((lead, idx) => ({
+        ...lead,
+        id: lead.id || `${Date.now()}_${idx}`,
+      }));
+      const arr = normalizeLeads(leads);
+  setLeads(arr);
+  setHasUploadedFile(true);
+      // Also update pipeline state so leads appear in correct columns
+      const newPipeline = {
+        lead: [],
+        contacted: [],
+        client: [],
+        archived: [],
+      };
+      arr.forEach(lead => {
+        const status = lead.status || 'lead';
+        if (newPipeline[status]) {
+          newPipeline[status].push(lead);
+        }
+      });
+      setPipeline(newPipeline);
     };
     reader.readAsArrayBuffer(file);
   }
 
-  function updateLeadStatus(idx, newStatus) {
+  async function updateLeadStatus(idx, newStatus) {
     const lead = leadsData[idx];
-    setLeads(leadsData =>
-      leadsData.map((l, i) =>
-        i === idx ? { ...l, status: newStatus } : l
-      )
-    );
-    fetch(`/api/leads/${lead.id}/status`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: newStatus }),
-    })
-      .then(res => res.json())
-      .then(updated => {
-        // Re-fetch leads for real-time sync
-        fetchLeads();
+    if (!lead || !lead.id) return;
+
+    try {
+      // Optimistic UI update
+      setLeads(prevLeads => {
+        const updated = prevLeads.map((l, i) =>
+          i === idx ? { ...l, status: newStatus } : l
+        );
+        syncPipelineFromLeads(updated);
+        return updated;
       });
+
+      // Send to server
+      const url = `${API_BASE}/api/leads/${lead.id}/status`;
+      const res = await fetch(url, {
+        method: "PUT",
+        headers: { 
+          "Content-Type": "application/json", 
+          "Accept": "application/json" 
+        },
+        body: JSON.stringify({ status: newStatus }),
+      });
+
+      if (!res.ok) {
+        const text = await res.text();
+        console.error('Status update failed:', res.status, text);
+        // Refresh from server on error to ensure UI matches DB
+        await fetchLeads();
+        return;
+      }
+
+      // Success - refresh from server to ensure consistency
+      await fetchLeads();
+
+    } catch (err) {
+      console.error('Status update error:', err);
+      // Refresh on error to reconcile UI state
+      await fetchLeads();
+    }
   }
 
-  function fetchLeads() {
-    fetch("/api/leads")
-      .then(res => res.json())
-      .then(data => setLeads(data));
+  // helper: get label for owner id
+  function getOwnerLabel(owner) {
+    if (owner === null || owner === undefined || owner === '') return "Unassigned";
+    const u = usersToDivide.find(x => String(x.id) === String(owner));
+    return u ? u.label : String(owner);
   }
+
+  // derive local numeric owner id for filtering
+  const localOwnerId = (() => {
+    if (userId) return Number(userId);
+    const u = usersToDivide.find(x => (x.username && x.username === username) || x.label === username || String(x.id) === String(username));
+    return u ? u.id : null;
+  })();
 
   // Filter leads based on search term
   const filteredLeads = (role === "admin"
     ? leadsData
-    : leadsData.filter(lead => lead.owner === username)
+    : leadsData.filter(lead => {
+        // owner stored as numeric id on server; match by numeric id when available
+        if (localOwnerId !== null) return Number(lead.owner) === Number(localOwnerId);
+        // fallback: string-match
+        const owner = (lead?.owner ?? "").toString().toLowerCase();
+        const local = (username ?? "").toString().toLowerCase();
+        if (!local) return true;
+        return owner.includes(local) || local.includes(owner);
+      })
   ).filter(lead =>
-    (lead.name || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
-    (lead.company || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
-    (lead.status || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
-    (lead.owner || "").toLowerCase().includes(searchTerm.toLowerCase())
-  );
+     (lead.name || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
+     (lead.company || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
+     (lead.status || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
+     (lead.owner || "").toString().toLowerCase().includes(searchTerm.toLowerCase())
+   );
+
+  // Fetch leads helper (for backend sync, if needed)
+  const fetchLeads = useCallback(async () => {
+    try {
+      const username = localStorage.getItem('username') || '';
+      const role = localStorage.getItem('role') || '';
+      const userId = localStorage.getItem('userId') || '';
+
+      const fetchUrl = role === 'admin'
+        ? `${API_BASE}/api/leads?role=admin`
+        : `${API_BASE}/api/leads?username=${encodeURIComponent(userId || username)}&role=${encodeURIComponent(role)}`;
+
+      const res = await fetch(fetchUrl, { headers: { 'Accept': 'application/json' } });
+      const text = await res.text();
+      let data;
+      try { data = text ? JSON.parse(text) : []; } catch (e) { data = text; }
+      if (!res.ok) {
+        console.error('fetchLeads failed', res.status, data);
+        throw new Error(`leads fetch failed ${res.status}: ${JSON.stringify(data)}`);
+      }
+      const arr = normalizeLeads(data);
+      setLeads(arr);
+      syncPipelineFromLeads(arr);
+      return arr;
+    } catch (err) {
+      console.error('fetchLeads error:', err);
+      setLeads([]);
+      syncPipelineFromLeads([]);
+      return [];
+    }
+  }, []);
+
+  // Global search is provided by SearchContext/GlobalSearch component.
 
   return (
-  <div className="min-h-screen bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] p-8 text-white font-sans">
+  <div
+    className="min-h-screen bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] p-8 text-white font-sans"
+    style={{ ['--themeColor']: themeColor, ['--themeColorRgba']: hexToRgba(themeColor, 0.25) }}
+  >
       <div className="flex items-center justify-between mb-6">
-        <h2 className="text-3xl font-extrabold text-[#00ADB5] flex items-center tracking-tight drop-shadow-lg">
-          Lead Status Pipeline
-        </h2>
-  <div className="flex gap-4 items-center">
-          {role === "admin" && (
-            <>
-              <label className="flex flex-col items-center justify-center cursor-pointer w-40 h-12">
-                <input
-                  type="file"
-                  accept=".xlsx, .xls"
-                  onChange={handleFileUpload}
-                  className="hidden"
-                  id="upload-leads"
-                />
-                <span
-                  onClick={() => document.getElementById("upload-leads").click()}
-                  className="bg-purple-600 hover:bg-purple-700 text-white px-4 py-2 rounded shadow font-bold transition-transform hover:scale-105 w-full h-12 flex items-center justify-center text-center"
-                  style={{ minWidth: "160px" }}
-                >
-                  📤 Upload
-                </span>
-              </label>
+            <h2 className="text-3xl font-extrabold text-[#00ADB5] flex items-center tracking-tight drop-shadow-lg">
+              Lead Status Pipeline
+            </h2>
+      <div className="flex gap-4 items-center">
+              {role === "admin" && (
+                <>
+                  <label className="flex flex-col items-center justify-center cursor-pointer w-40 h-12">
+                    <input
+                      type="file"
+                      accept=".xlsx, .xls"
+                      onChange={handleFileUpload}
+                      className="hidden"
+                      id="upload-leads"
+                    />
+                    <span
+                      onClick={() => document.getElementById("upload-leads").click()}
+                      className="bg-purple-600 hover:bg-purple-700 text-white px-4 py-2 rounded shadow font-bold transition-transform hover:scale-105 w-full h-12 flex items-center justify-center text-center"
+                      style={{ minWidth: "160px" }}
+                    >
+                      📤 Upload
+                    </span>
+                  </label>
+                  <button
+                    onClick={divideLeads}
+                    className="bg-green-500 hover:bg-green-600 text-white px-4 py-2 rounded shadow font-bold transition-transform hover:scale-105 w-40 h-12 flex items-center justify-center"
+                    disabled={!leadsData.length}
+                    style={{ minWidth: "160px" }}
+                  >
+                    🔀 Divide Leads
+                  </button>
+                </>
+              )}
+
+              {/* Back button on the right - visible to all users */}
               <button
-                onClick={divideLeads}
-                className="bg-green-500 hover:bg-green-600 text-white px-4 py-2 rounded shadow font-bold transition-transform hover:scale-105 w-40 h-12 flex items-center justify-center"
-                disabled={!leadsData.length}
-                style={{ minWidth: "160px" }}
+                onClick={goBack}
+                aria-label="Go back"
+                className="ml-2 bg-[#00ADB5] hover:bg-[#009b9a] text-white px-4 py-2 rounded shadow font-bold flex items-center gap-2"
               >
-                🔀 Divide Leads
+                <span className="text-lg">←</span>
+                <span className="hidden sm:inline">Back</span>
               </button>
-            </>
-          )}
-        </div>
-      </div>
+            </div>
+          </div>
 
       <div className="mb-4 flex justify-end">
         <input
@@ -308,66 +454,107 @@ export default function LeadPipeline() {
           onChange={e => setSearchTerm(e.target.value)}
           className="px-4 py-2 rounded bg-[#16213E] text-white border border-[#00ADB5] w-64 placeholder-[#B8C1EC] focus:outline-none shadow"
         />
+            {/* Global search dropdown */}
+            {/** show when user typed 2+ chars or when searching */}
+            <div className="relative">
+              {(isGlobalSearching || (searchTerm && searchTerm.length >= 2 && globalResults.length > 0)) && (
+                <div className="absolute right-0 mt-12 w-[480px] max-h-80 overflow-auto bg-[#0f1724] border border-[#00ADB5] rounded shadow-lg z-50 p-3 text-sm">
+                  {isGlobalSearching ? (
+                    <div className="text-gray-300">Searching...</div>
+                  ) : null}
+                  {/* Do not show 'No results' to avoid intrusive UX; empty dropdown will simply show nothing. */}
+                  {!isGlobalSearching && globalResults.length > 0 && (
+                    <div className="space-y-3">
+                      {Object.entries(globalResults.reduce((acc, it) => {
+                        const t = it.type || 'other';
+                        acc[t] = acc[t] || [];
+                        acc[t].push(it);
+                        return acc;
+                      }, {})).map(([type, items]) => (
+                        <div key={type}>
+                          <div className="text-xs text-[#00ADB5] font-semibold mb-1">{type.toUpperCase()}</div>
+                          <ul className="space-y-1">
+                            {items.map((r, i) => (
+                              <li key={i} className="px-2 py-1 rounded hover:bg-[#16213E]">
+                                <div className="font-medium text-white">{r.name || r.title || r.company || r.originalname || r.email || r.summary || 'Item'}</div>
+                                <div className="text-xs text-gray-300">{r.type} {r.email ? `· ${r.email}` : ''}</div>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
       </div>
 
       {/* Show uploaded leads and their owners */}
       {leadsData.length > 0 && (
         <div className="mb-8">
-          <h3 className="text-lg font-bold text-purple-300 mb-2">Uploaded Leads</h3>
+          <h3 className="text-lg font-bold mb-2" style={{ color: themeColor }}>Uploaded Leads</h3>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {filteredLeads.map((lead, idx) => (
-              <div key={idx} className="glass-card flex flex-col">
-                <span className="font-bold text-pink-400">{lead.name || lead.company || `Lead ${idx + 1}`}</span>
-                <span className="text-purple-200">Status: {lead.status}</span>
-                <span className="text-purple-300">Owner: {lead.owner || "Unassigned"}</span>
+            {(role === "admin"
+              ? filteredLeads
+              : filteredLeads.filter(lead => lead.status === "lead")
+            ).map((lead, idx) => (
+              <div key={lead.id || `uploaded-${idx}`} className="glass-card flex flex-col">
+                <span className="font-bold" style={{ color: themeColor }}>{lead.name || lead.company || `Lead ${idx + 1}`}</span>
+                <span className="text-gray-300">Status: {lead.status}</span>
+                <span className="text-gray-300">Owner: {getOwnerLabel(lead.owner)}</span>
                 {role === "admin" && (
                   <div className="mt-2">
-                    <span className="text-xs text-purple-200 mr-2">Assign to:</span>
-                    {USERS.map(user => (
+                    <span className="text-xs mr-2" style={{ color: themeColor }}>Assign to:</span>
+                    {usersToDivide.map(user => (
                       <button
-                        key={user}
-                        className="text-xs bg-purple-700 hover:bg-pink-500 text-white px-2 py-1 rounded mr-2"
-                        onClick={() => assignUploadedLead(idx, user)}
+                        key={user.id}
+                        className="text-xs text-white px-2 py-1 rounded mr-2"
+                        style={{ background: `linear-gradient(90deg, ${themeColor} 0%, #FF5722 100%)` }}
+                        onClick={() => assignUploadedLead(idx, user.id)}
                         disabled={isFinalAssigned}
                       >
-                        {user}
+                        {user.label}
                       </button>
                     ))}
                   </div>
                 )}
-                {role === "admin" || lead.owner === username ? (
-                  <div className="mt-2 flex gap-2 items-center">
-                    <span className="text-xs text-purple-200 mr-2">Status:</span>
-                    <select
-                      value={lead.status}
-                      onChange={e => updateLeadStatus(idx, e.target.value)}
-                      className="bg-[#232946] text-purple-100 rounded px-2 py-1 text-xs"
-                      disabled={isFinalAssigned}
-                    >
-                      <option value="lead">Lead</option>
-                      <option value="contacted">Contacted</option>
-                      <option value="client">Client</option>
-                      <option value="archived">Archived</option>
-                    </select>
-                  </div>
-                ) : null}
+                {role === "admin" || Number(lead.owner) === Number(localOwnerId) ? (
+                   <div className="mt-2 flex gap-2 items-center">
+                     <span className="text-xs mr-2" style={{ color: themeColor }}>Status:</span>
+                     <select
+                     
+                      value={lead.status ?? ''}
+                       onChange={e => updateLeadStatus(idx, e.target.value)}
+                       className="bg-[#232946] text-white rounded px-2 py-1 text-xs"
+                       style={{ border: `1px solid ${themeColor}` }}
+                       disabled={isFinalAssigned}
+                     >
+                       <option value="lead">Lead</option>
+                       <option value="contacted">Contacted</option>
+                       <option value="client">Client</option>
+                       <option value="archived">Archived</option>
+                     </select>
+                   </div>
+                 ) : null}
               </div>
             ))}
           </div>
           {/* Optionally, show a summary of how many leads each user has */}
           {role === "admin" && (
             <div className="mt-4">
-              <h4 className="text-sm font-bold text-pink-400 mb-2">Leads per User:</h4>
-              <ul className="text-xs text-purple-200">
-                {USERS.map(user => (
-                  <li key={user}>
-                    {user}: {leadsData.filter(l => l.owner === user).length}
+              <h4 className="text-sm font-bold mb-2" style={{ color: themeColor }}>Leads per User:</h4>
+                  <ul className="text-xs text-gray-300">
+                {usersToDivide.map(user => (
+                  <li key={user.id}>
+                    {user.label}: {leadsData.filter(l => Number(l.owner) === Number(user.id)).length}
                   </li>
                 ))}
               </ul>
               {/* Final Assign Button */}
               <button
-                className={`mt-6 bg-green-500 hover:bg-green-600 text-white px-4 py-2 rounded shadow font-bold ${isFinalAssigned ? "opacity-60 cursor-not-allowed" : ""}`}
+                className={`mt-6 text-white px-4 py-2 rounded shadow font-bold ${isFinalAssigned ? "opacity-60 cursor-not-allowed" : ""}`}
+                style={{ background: `linear-gradient(90deg, ${themeColor} 0%, #FF5722 100%)` }}
                 onClick={handleFinalAssign}
                 disabled={isFinalAssigned}
               >
@@ -381,7 +568,7 @@ export default function LeadPipeline() {
         </div>
       )}
 
-  <div className="p-6 bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] rounded-3xl shadow-2xl">
+          <div className="p-6 bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] rounded-3xl shadow-2xl">
         {/* Pipeline Analytics */}
         <div className="mb-6 flex gap-6 items-center">
           <div className="glass-card flex flex-col items-center justify-center px-6 py-4">
@@ -394,7 +581,8 @@ export default function LeadPipeline() {
           </div>
           <button
             onClick={addStage}
-            className="bg-gradient-to-r from-[#00ADB5] to-[#FF5722] text-white px-4 py-2 rounded shadow font-bold"
+            className="text-white px-4 py-2 rounded shadow font-bold"
+            style={{ background: `linear-gradient(90deg, ${themeColor} 0%, #FF5722 100%)` }}
           >
             + Add Stage
           </button>
@@ -408,49 +596,56 @@ export default function LeadPipeline() {
                     ref={provided.innerRef}
                     {...provided.droppableProps}
                     className="flex-1 min-w-[250px] bg-[#181c2f]/70 rounded-2xl p-4 shadow-lg"
+                    style={{ border: `1px solid ${themeColor}` }}
                   >
                     <div className="flex items-center gap-2 mb-4">
                       <span className={`w-3 h-3 rounded-full ${status.color} inline-block`}></span>
                       <span className="font-semibold text-[#00ADB5] text-lg drop-shadow">{status.icon} {status.label}</span>
                     </div>
                     <div className="space-y-4 min-h-[60px]">
-                      {pipeline[status.key]?.map((card, idx) => (
-                        <Draggable draggableId={card.id} index={idx} key={card.id}>
-                          {(provided, snapshot) => (
-                            <div
-                              ref={provided.innerRef}
-                              {...provided.draggableProps}
-                              {...provided.dragHandleProps}
-                              className={`rounded-xl p-4 bg-gradient-to-br from-[#16213E] via-[#0F3460] to-[#232946] shadow-md border-l-4 ${status.color} transition-all ${
-                                snapshot.isDragging ? "scale-105 shadow-2xl animate-bounce" : ""
-                              }`}
-                            >
-                              <div className="flex justify-between items-center mb-2">
-                                <span
-                                  className="font-bold text-[#00ADB5] cursor-pointer hover:text-[#FF5722] text-lg drop-shadow"
-                                  onClick={() => openDrawer(card, status.key)}
-                                >
-                                  {card.name}
-                                </span>
-                                <span title={status.label}>{status.icon}</span>
+                      {pipeline[status.key]?.map((card, idx) => {
+                        const stableId = card && card.id ? String(card.id) : `${status.key}-${idx}`;
+                        return (
+                          <Draggable draggableId={stableId} index={idx} key={stableId}>
+                            {(provided, snapshot) => (
+                              <div
+                                ref={provided.innerRef}
+                                {...provided.draggableProps}
+                                {...provided.dragHandleProps}
+                                className={`rounded-xl p-4 bg-gradient-to-br from-[#16213E] via-[#0F3460] to-[#232946] shadow-md transition-all ${
+                                  snapshot.isDragging ? "scale-105 shadow-2xl animate-bounce" : ""
+                                }`}
+                                style={{ borderLeft: `4px solid ${themeColor}` }}
+                              >
+                                <div className="flex justify-between items-center mb-2">
+                                  <span
+                                    className="font-bold cursor-pointer text-lg drop-shadow"
+                                    onClick={() => openDrawer(card, status.key)}
+                                    style={{ color: themeColor }}
+                                  >
+                                    {card.name}
+                                  </span>
+                                  <span title={status.label}>{status.icon}</span>
+                                </div>
+                                <div className="flex items-center justify-between">
+                                  <span className="text-xs text-gray-300">
+                                    Owner: <span className="font-semibold text-white">{card.owner}</span>
+                                  </span>
+                                  <button
+                                    className="text-xs hover:underline font-bold"
+                                    onClick={() =>
+                                      setAssignModal({ open: true, card, status: status.key })
+                                    }
+                                    style={{ color: '#FF5722' }}
+                                  >
+                                    Assign
+                                  </button>
+                                </div>
                               </div>
-                              <div className="flex items-center justify-between">
-                                <span className="text-xs text-[#B8C1EC]">
-                                  Owner: <span className="font-semibold text-white">{card.owner}</span>
-                                </span>
-                                <button
-                                  className="text-xs text-[#FF5722] hover:underline font-bold"
-                                  onClick={() =>
-                                    setAssignModal({ open: true, card, status: status.key })
-                                  }
-                                >
-                                  Assign
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </Draggable>
-                      ))}
+                            )}
+                          </Draggable>
+                        );
+                      })}
                       {provided.placeholder}
                     </div>
                   </div>
@@ -491,13 +686,13 @@ export default function LeadPipeline() {
             <div className="bg-[#232946] rounded-2xl p-8 shadow-2xl min-w-[300px]">
               <h3 className="text-lg font-bold mb-4 text-pink-400">Assign Owner</h3>
               <div className="space-y-2">
-                {USERS.map((user) => (
+                {usersToDivide.map((user) => (
                   <button
-                    key={user}
+                    key={user.id}
                     className="block w-full text-left px-4 py-2 rounded hover:bg-pink-500/30 text-purple-100"
-                    onClick={() => assignOwner(user)}
+                    onClick={() => assignOwner(user.id)}
                   >
-                    {user}
+                    {user.label}
                   </button>
                 ))}
               </div>
@@ -538,4 +733,3 @@ export default function LeadPipeline() {
     </div>
   );
 }
-

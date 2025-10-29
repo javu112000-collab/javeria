@@ -1,6 +1,7 @@
 // src/pages/ActiveCompanies.jsx
 import React, { useEffect, useState } from "react";
 import SearchBar from '../components/SearchBar';
+import BackButton from '../components/BackButton';
 import axios from "axios";
 import { useNavigate } from "react-router-dom";
 
@@ -64,9 +65,12 @@ export function ActiveCompanies({ search = "" }) {
         <div className="min-h-screen bg-gradient-to-br from-[#1A1A2E] via-[#16213E] to-[#0F3460] p-8 text-white">
             <div className="max-w-2xl mx-auto">
                 <div className="flex items-center justify-between mb-8">
-                    <h1 className="text-4xl font-extrabold text-[#00ADB5] tracking-wide">
-                        🌐 Active Companies
-                    </h1>
+                    <div className="flex items-center gap-4">
+                          <h1 className="text-4xl font-extrabold text-[#00ADB5] tracking-wide">
+                              🌐 Active Companies
+                          </h1>
+                          <BackButton className="bg-[#16213E] border border-[#00ADB5] text-[#00ADB5] px-3 py-1 rounded hover:bg-[#0f2a3a] ml-4">← Back</BackButton>
+                        </div>
                 </div>
                 <SearchBar value={searchState} onChange={setSearchState} placeholder="Search companies..." />
                 {loading && <p className="text-[#B8C1EC]">Loading companies...</p>}

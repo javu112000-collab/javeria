@@ -1,5 +1,12 @@
+import React from 'react';
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import axios from 'axios';
+
+// Create api client. Prefer REACT_APP_API_URL when set; otherwise use relative paths
+// so CRA dev-server proxy (client/package.json -> "proxy") can forward requests to the backend.
+const API_BASE = process.env.REACT_APP_API_URL || '';
+const api = axios.create({ baseURL: API_BASE || undefined });
 
 export default function Login() {
   const [email, setEmail] = useState("");
@@ -11,34 +18,29 @@ export default function Login() {
   const handleLogin = (e) => {
     e.preventDefault();
     setError("");
-    // Demo credentials
-    const adminCred = { email: "admin@example.com", password: "admin123" };
-    const userCred = { email: "user@example.com", password: "password123" };
-
     if (!email || !password) {
       setError("Please enter both email and password.");
       return;
     }
 
-    if (
-      role === "admin" &&
-      email === adminCred.email &&
-      password === adminCred.password
-    ) {
-      localStorage.setItem("role", "admin");
-      localStorage.setItem("username", email.split("@")[0]); // Save username from email
-      navigate("/dashboard");
-    } else if (
-      role === "user" &&
-      email === userCred.email &&
-      password === userCred.password
-    ) {
-      localStorage.setItem("role", "user");
-      localStorage.setItem("username", email.split("@")[0]); // Save username from email
-      navigate("/dashboard");
-    } else {
-      setError("Invalid email or password.");
-    }
+    // Call server login endpoint
+    api.post('/api/auth/login', { email, password })
+      .then(res => {
+        if (res.data && res.data.ok && res.data.user) {
+          const u = res.data.user;
+          localStorage.setItem('role', u.role || 'user');
+          localStorage.setItem('username', (u.name || u.email || '').split('@')[0]);
+          navigate('/dashboard');
+        } else {
+          setError((res.data && (res.data.error || res.data.message)) || 'Invalid credentials');
+        }
+      })
+      .catch(err => {
+        // Log full error to console to help diagnose network / proxy / CORS issues
+        console.error('Login request failed', err);
+        const msg = err && err.response && err.response.data && err.response.data.error ? err.response.data.error : (err.message || 'Login failed');
+        setError(msg);
+      });
     };
 
   return (
@@ -91,6 +93,7 @@ export default function Login() {
         <input
           type="email"
           placeholder="Email"
+          autoComplete="username"
           className="w-full mb-4 px-4 py-2 rounded-xl border border-purple-300 bg-[#232946] text-white placeholder-purple-400 focus:outline-none focus:ring-2 focus:ring-pink-400 transition"
           value={email}
           onChange={(e) => setEmail(e.target.value)}
@@ -98,6 +101,7 @@ export default function Login() {
         <input
           type="password"
           placeholder="Password"
+          autoComplete="current-password"
           className="w-full mb-6 px-4 py-2 rounded-xl border border-purple-300 bg-[#232946] text-white placeholder-purple-400 focus:outline-none focus:ring-2 focus:ring-pink-400 transition"
           value={password}
           onChange={(e) => setPassword(e.target.value)}

@@ -3,67 +3,87 @@ const cors = require("cors");
 const { Pool } = require("pg");
 const path = require("path");
 const multer = require('multer');
+const fs = require('fs');
+const pdfParse = require('pdf-parse');
+const bcrypt = require('bcryptjs');
+
+// Ensure uploads directory exists
+const uploadsDir = path.join(__dirname, 'uploads');
+if (!fs.existsSync(uploadsDir)) {
+  fs.mkdirSync(uploadsDir, { recursive: true });
+}
+
+// Configure multer for file uploads
+const storage = multer.diskStorage({
+  destination: function (req, file, cb) {
+    cb(null, uploadsDir)
+  },
+  filename: function (req, file, cb) {
+    // Keep original filename extension
+    const ext = path.extname(file.originalname);
+    cb(null, file.originalname) // Use original filename to make it easier to track
+  }
+});
+
+const upload = multer({ 
+  storage: storage,
+  limits: {
+    fileSize: 10 * 1024 * 1024 // 10MB limit
+  },
+  fileFilter: function (req, file, cb) {
+    if (file.mimetype !== 'application/pdf') {
+      return cb(new Error('Only PDF files are allowed!'), false);
+    }
+    cb(null, true);
+  }
+});
 
 const app = express(); // <-- This must be first!
 
 app.use(cors());
-app.use(express.json());
+// Serve uploaded files statically
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+// Increase JSON body parser limit to allow larger bulk uploads from client (e.g., Excel imports)
+app.use(express.json({ limit: '10mb' }));
+// Debug: log content-type for incoming requests
+app.use((req, res, next) => {
+  try { console.log('REQ', req.method, req.url, 'Content-Type:', req.headers['content-type']); } catch(e) {}
+  next();
+});
 
-// PostgreSQL pool setup (update with your DB config)
+// Temporary debug handler: quick responder for bulk-update to verify reachability
+app.put('/api/leads/bulk-update', (req, res, next) => {
+  try {
+    console.log('DEBUG: temporary /api/leads/bulk-update hit - body keys:', req && req.body ? Object.keys(req.body) : 'no-body');
+    // Don't short-circuit existing implementation; continue to next handler if present
+    return next();
+  } catch (e) {
+    console.error('DEBUG bulk-update middleware error', e && e.message ? e.message : e);
+    return next();
+  }
+});
+// Temporary debug route to list whether auth routes are registered
+app.get('/__routes', (req, res) => {
+  try {
+    if (app._router && Array.isArray(app._router.stack)) {
+      const paths = app._router.stack.filter(Boolean).map(m => (m.route && m.route.path) ? m.route.path : null).filter(Boolean);
+      return res.json({ ok: true, routes: paths });
+    }
+    return res.json({ ok: false, message: 'Router stack not available' });
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: String(e) });
+  }
+});
+
+// PostgreSQL pool setup (reads from environment variables with fallbacks)
 const pool = new Pool({
-  user: 'postgres',
-  host: 'localhost',
-  database: 'cmrdb',
-  password: 'Back@123',
-  port: 5432,
+  user: process.env.DB_USER || 'postgres',
+  host: process.env.DB_HOST || 'localhost',
+  database: process.env.DB_NAME || 'crm',
+  password: process.env.DB_PASSWORD || 'Elephant321',
+  port: Number(process.env.DB_PORT) || 5432,
 });
-
-// File upload setup
-const upload = multer({ dest: 'uploads/' }); // or configure as needed
-
-// Serve static files from the "uploads" directory
-app.use('/uploads', express.static('uploads'));
-
-// --- Global Search Endpoint ---
-app.get('/api/global-search', async (req, res) => {
-  const q = req.query.q;
-  if (!q || q.length < 2) return res.json({ results: [] });
-  try {
-    // Use ILIKE for case-insensitive search in Postgres
-    const [companies, contacts, leads, reports, compliances] = await Promise.all([
-      pool.query("SELECT *, 'company' as type FROM companies WHERE name ILIKE $1 OR industry ILIKE $1", [`%${q}%`]),
-      pool.query("SELECT *, 'contact' as type FROM contacts WHERE name ILIKE $1 OR email ILIKE $1 OR phone ILIKE $1 OR company ILIKE $1 OR role ILIKE $1 OR designation ILIKE $1 OR linkedin ILIKE $1", [`%${q}%`]),
-      pool.query("SELECT *, 'lead' as type FROM leads WHERE name ILIKE $1 OR email ILIKE $1 OR company ILIKE $1 OR status ILIKE $1", [`%${q}%`]),
-      pool.query("SELECT *, 'report' as type FROM reports WHERE company ILIKE $1 OR summary ILIKE $1 OR metrics ILIKE $1 OR originalname ILIKE $1", [`%${q}%`]),
-      pool.query("SELECT *, 'compliance' as type FROM compliances WHERE name ILIKE $1 OR status ILIKE $1 OR notes ILIKE $1", [`%${q}%`]),
-    ]);
-    res.json({
-      results: [
-        ...companies.rows,
-        ...contacts.rows,
-        ...leads.rows,
-        ...reports.rows,
-        ...compliances.rows
-      ]
-    });
-  } catch (err) {
-    res.status(500).json({ error: 'Global search failed', details: err.message });
-  }
-});
-
-// Signup request: save to pending_users
-app.post('/api/signup-request', async (req, res) => {
-  const { name, email, password } = req.body;
-  try {
-    await pool.query(
-      'INSERT INTO pending_users (name, email, password) VALUES ($1, $2, $3)',
-      [name, email, password]
-    );
-    res.json({ ok: true, message: 'Signup request submitted. Await admin approval.' });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
+ 
 
 // Admin: list pending users
 app.get('/api/pending-users', async (req, res) => {
@@ -79,8 +99,10 @@ app.post('/api/approve-user', async (req, res) => {
     const result = await pool.query('SELECT * FROM pending_users WHERE id = $1', [id]);
     if (result.rows.length === 0) return res.status(404).json({ ok: false, error: 'User not found' });
     const user = result.rows[0];
+    console.log('Approving pending user:', { id: user.id, email: user.email, name: user.name });
     // Add to users table (replace with your users table/logic)
     await pool.query('INSERT INTO users (name, email, password) VALUES ($1, $2, $3)', [user.name, user.email, user.password]);
+    console.log('Inserted into users table for email:', user.email);
     // Remove from pending_users
     await pool.query('DELETE FROM pending_users WHERE id = $1', [id]);
     res.json({ ok: true, message: 'User approved and activated.' });
@@ -100,18 +122,125 @@ app.post('/api/reject-user', async (req, res) => {
   }
 });
 
+// Public: signup - create pending user (hashed password stored)
+const handleSignup = async (req, res) => {
+  try {
+    console.log('DEBUG signup body:', req.body);
+    const { name, username, email, password } = req.body || {};
+    const finalName = name || username;
+    if (!finalName || !email || !password) return res.status(400).json({ ok: false, error: 'name/username, email and password are required' });
+
+    // Ensure email is not already in users or pending_users
+    const existing = await db.query('SELECT id FROM users WHERE email = $1', [email]);
+    if (existing.rows.length > 0) return res.status(400).json({ ok: false, error: 'Email already registered' });
+    const pendingExisting = await db.query('SELECT id FROM pending_users WHERE email = $1', [email]);
+    if (pendingExisting.rows.length > 0) return res.status(400).json({ ok: false, error: 'Signup request already pending' });
+
+  const hashed = await bcrypt.hash(password, 10);
+  await db.query('INSERT INTO pending_users (name, email, password) VALUES ($1, $2, $3)', [finalName, email, hashed]);
+
+    // create a notification for admins
+    await db.query('INSERT INTO notifications (type, title, message, timestamp, read) VALUES ($1, $2, $3, $4, $5)', [
+      'admin',
+      'New signup request',
+  `New user signup request: ${finalName} <${email}>`,
+      new Date().toISOString(),
+      false
+    ]).catch(() => {});
+
+    res.status(201).json({ ok: true, message: 'Signup request submitted for admin approval.' });
+  } catch (err) {
+    console.error('Signup failed:', err && err.message ? err.message : err);
+    res.status(500).json({ ok: false, error: 'Signup failed', details: err && err.message ? err.message : String(err) });
+  }
+};
+app.post('/api/signup', handleSignup);
+
+// Public: login - authenticate only against approved users table
+const handleLogin = async (req, res) => {
+  try {
+    // Debug: log incoming login body to help diagnose 500s during development
+    try { console.log('DEBUG handleLogin body:', JSON.stringify(req.body)); } catch(e) { console.log('DEBUG handleLogin body (non-serializable)'); }
+    const { email, password } = req.body || {};
+    if (!email || !password) return res.status(400).json({ ok: false, error: 'email and password are required' });
+
+    console.log('Login attempt for email:', email);
+    const result = await db.query('SELECT * FROM users WHERE email = $1', [email]);
+    if (result.rows.length === 0) return res.status(401).json({ ok: false, error: 'Invalid credentials' });
+    const user = result.rows[0];
+    const match = await bcrypt.compare(password, user.password);
+    console.log('Password match result for', email, ':', !!match);
+    if (!match) return res.status(401).json({ ok: false, error: 'Invalid credentials' });
+
+    // Return a simple user object (no JWT implemented here)
+    res.json({ ok: true, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: 'Login failed', details: err && err.message ? err.message : String(err) });
+  }
+};
+app.post('/api/login', handleLogin);
+// Aliases for clients using /api/auth/* (registered before server starts)
+app.post('/api/auth/register', (req, res) => handleSignup(req, res));
+app.post('/api/auth/login', (req, res) => handleLogin(req, res));
+
 // TEST ENDPOINT FOR EXPRESS ROUTE DEBUGGING
 app.get('/api/test', (req, res) => {
   res.json({ ok: true, message: 'Express route is working.' });
 });
 
+// Dev-only debug endpoints to inspect users and pending users
+app.get('/__debug/users', async (req, res) => {
+  if (process.env.NODE_ENV === 'production') return res.status(404).json({ ok: false, error: 'Not available' });
+  try {
+    const r = await db.query('SELECT id, name, email, role, created_at FROM users ORDER BY id DESC LIMIT 200');
+    res.json({ ok: true, users: r.rows });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e) });
+  }
+});
+
+app.get('/__debug/pending', async (req, res) => {
+  if (process.env.NODE_ENV === 'production') return res.status(404).json({ ok: false, error: 'Not available' });
+  try {
+    const r = await db.query('SELECT id, name, email, requested_at FROM pending_users ORDER BY requested_at DESC LIMIT 200');
+    res.json({ ok: true, pending: r.rows });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e) });
+  }
+});
+
+// API-prefixed debug routes (not caught by client-side fallback)
+app.get('/api/__debug/users', async (req, res) => {
+  console.log('Debug API request: /api/__debug/users');
+  if (process.env.NODE_ENV === 'production') return res.status(404).json({ ok: false, error: 'Not available' });
+  try {
+    const r = await db.query('SELECT id, name, email, role, created_at FROM users ORDER BY id DESC LIMIT 200');
+    res.json({ ok: true, users: r.rows });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e) });
+  }
+});
+
+app.get('/api/__debug/pending', async (req, res) => {
+  console.log('Debug API request: /api/__debug/pending');
+  if (process.env.NODE_ENV === 'production') return res.status(404).json({ ok: false, error: 'Not available' });
+  try {
+    const r = await db.query('SELECT id, name, email, requested_at FROM pending_users ORDER BY requested_at DESC LIMIT 200');
+    res.json({ ok: true, pending: r.rows });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e) });
+  }
+});
+
 // Users endpoint (sample data)
 app.get("/api/users", async (req, res) => {
-  res.json([
-    { username: "admin", role: "admin" },
-    { username: "user1", role: "user" },
-    { username: "user2", role: "user" }
-  ]);
+  try {
+    const { rows } = await db.query('SELECT id, name, email, role, created_at FROM users ORDER BY id DESC');
+    res.json(rows);
+  } catch (err) {
+    console.error('Failed to fetch users:', err && err.message ? err.message : err);
+    res.status(500).json({ error: 'Database error fetching users' });
+  }
 });
 // Dashboard analytics endpoints for charts
 app.get("/api/analytics/sales", async (req, res) => {
@@ -172,14 +301,179 @@ app.get("/api/dashboard/metrics", async (req, res) => {
   });
 });
 
-// PostgreSQL connection
+// Another DB pool used across endpoints (also reads env vars)
 const db = new Pool({
-  host: "localhost",
-  user: "postgres",
-  password: "Back@123",
-  database: "cmrdb",
-  port: 5432,
+  host: process.env.DB_HOST || 'localhost',
+  user: process.env.DB_USER || 'postgres',
+  password: process.env.DB_PASSWORD || 'Elephant321',
+  database: process.env.DB_NAME || 'crm',
+  port: Number(process.env.DB_PORT) || 5432,
 });
+
+// Quick connection test to surface clearer errors early (helpful for auth failures)
+(async function testDbConnections() {
+  try {
+    await pool.query('SELECT 1');
+    console.log('Primary DB pool connected');
+  } catch (err) {
+    console.error('Primary DB pool connection failed:', err && err.message ? err.message : err);
+    if (err && err.message && err.message.toLowerCase().includes('password')) {
+      console.error('Database authentication failed. Check DB_USER/DB_PASSWORD environment variables or your Postgres roles.');
+    }
+  }
+  try {
+    await db.query('SELECT 1');
+    console.log('Secondary DB pool connected');
+  } catch (err) {
+    console.error('Secondary DB pool connection failed:', err && err.message ? err.message : err);
+    if (err && err.message && err.message.toLowerCase().includes('password')) {
+      console.error('Database authentication failed for secondary pool. Check DB_USER/DB_PASSWORD environment variables or your Postgres roles.');
+    }
+  }
+})();
+
+// Development helper: ensure minimal tables exist to avoid immediate 500s when DB schema is missing.
+(async function ensureTables() {
+  try {
+    await db.query(`CREATE TABLE IF NOT EXISTS activities (
+      id SERIAL PRIMARY KEY,
+      type TEXT,
+      title TEXT NOT NULL,
+      notes TEXT NOT NULL,
+      outcome TEXT,
+      timestamp TIMESTAMP
+    )`);
+    console.log('Ensured activities table exists');
+    // Ensure reminders table for the reminders endpoints
+    await db.query(`CREATE TABLE IF NOT EXISTS reminders (
+      id SERIAL PRIMARY KEY,
+      task TEXT NOT NULL,
+      due TEXT,
+      done BOOLEAN DEFAULT false
+    )`);
+    console.log('Ensured reminders table exists');
+    // Ensure notifications table used when creating reminders
+    await db.query(`CREATE TABLE IF NOT EXISTS notifications (
+      id SERIAL PRIMARY KEY,
+      type TEXT,
+      title TEXT,
+      message TEXT,
+      timestamp TIMESTAMP,
+      read BOOLEAN DEFAULT false
+    )`);
+    console.log('Ensured notifications table exists');
+    // Ensure reports table exists (used by /api/upload)
+    await db.query(`CREATE TABLE IF NOT EXISTS reports (
+      id SERIAL PRIMARY KEY,
+      filename TEXT,
+      originalname TEXT,
+      company TEXT,
+      year INTEGER,
+      metrics TEXT,
+      summary TEXT,
+      esg_score NUMERIC,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`);
+    console.log('Ensured reports table exists');
+
+    // Ensure users table exists (approved users)
+    await db.query(`CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      name TEXT,
+      email TEXT UNIQUE NOT NULL,
+      password VARCHAR(255) NOT NULL,
+      role TEXT DEFAULT 'user',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`);
+    console.log('Ensured users table exists');
+
+    // Ensure a default admin account exists for development
+    try {
+      const adminEmail = process.env.ADMIN_EMAIL || 'admin@example.com';
+      const adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
+      const a = await db.query('SELECT id FROM users WHERE email = $1', [adminEmail]);
+      if (a.rows.length === 0) {
+        const hashedAdmin = await bcrypt.hash(adminPassword, 10);
+        await db.query('INSERT INTO users (name, email, password, role) VALUES ($1, $2, $3, $4)', ['Administrator', adminEmail, hashedAdmin, 'admin']);
+        console.log('Inserted default admin user:', adminEmail);
+      } else {
+        console.log('Admin user exists:', adminEmail);
+      }
+    } catch (e) {
+      console.error('Failed to ensure default admin user:', e && e.message ? e.message : e);
+    }
+
+    // Ensure pending_users table exists (signup requests awaiting admin approval)
+    await db.query(`CREATE TABLE IF NOT EXISTS pending_users (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(100) NOT NULL,
+      email VARCHAR(100) UNIQUE NOT NULL,
+      password VARCHAR(255) NOT NULL,
+      requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`);
+    console.log('Ensured pending_users table exists');
+
+    // Ensure leads table exists (used by LeadPipeline upload & API)
+    await db.query(`CREATE TABLE IF NOT EXISTS leads (
+      id SERIAL PRIMARY KEY,
+      name TEXT,
+      company TEXT,
+      status TEXT,
+      owner TEXT,
+      contact TEXT,
+      value NUMERIC,
+      notes TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`);
+    console.log('Ensured leads table exists');
+
+    // Reconcile legacy schema differences: some environments created `leads` from
+    // the older SQL which had `stage` instead of `status` and may be missing
+    // the newer columns (company/owner/etc). Detect and fix those quietly.
+    try {
+      // If `stage` exists but `status` does not, rename it to `status`.
+      const stageRes = await db.query("SELECT 1 FROM information_schema.columns WHERE table_name='leads' AND column_name='stage'");
+      const statusRes = await db.query("SELECT 1 FROM information_schema.columns WHERE table_name='leads' AND column_name='status'");
+      if (stageRes.rowCount > 0 && statusRes.rowCount === 0) {
+        await db.query('ALTER TABLE leads RENAME COLUMN stage TO status');
+        console.log("Renamed column 'stage' -> 'status' on leads table");
+      }
+
+      // Helper to add a column if it does not exist yet.
+      const ensureColumn = async (colName, colTypeWithOpts) => {
+        const colCheck = await db.query("SELECT 1 FROM information_schema.columns WHERE table_name='leads' AND column_name=$1", [colName]);
+        if (colCheck.rowCount === 0) {
+          await db.query(`ALTER TABLE leads ADD COLUMN ${colName} ${colTypeWithOpts}`);
+          console.log(`Added column '${colName}' to leads table`);
+        }
+      };
+
+      await ensureColumn('company', 'TEXT');
+      await ensureColumn('owner', 'TEXT');
+      await ensureColumn('contact', 'TEXT');
+      await ensureColumn('value', 'NUMERIC');
+      await ensureColumn('notes', 'TEXT');
+    } catch (schemaErr) {
+      console.error('Failed to reconcile leads schema:', schemaErr && schemaErr.message ? schemaErr.message : schemaErr);
+    }
+
+    // Ensure compliances table exists (used by /api/compliances)
+    await db.query(`CREATE TABLE IF NOT EXISTS compliances (
+      id SERIAL PRIMARY KEY,
+      name TEXT,
+      status TEXT,
+      due_date DATE,
+      notes TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`);
+    console.log('Ensured compliances table exists');
+    // Ensure attachments column exists so we can persist uploaded filenames
+    await db.query(`ALTER TABLE compliances ADD COLUMN IF NOT EXISTS attachments TEXT[]`);
+    console.log('Ensured compliances attachments column exists');
+  } catch (err) {
+    console.error('Failed to ensure activities table exists:', err.message || err);
+  }
+})();
 
 // --- Companies Endpoints ---
 app.get("/api/companies", async (_, res) => {
@@ -257,16 +551,25 @@ app.get("/api/activities", async (req, res) => {
   }
 });
 app.post("/api/activities", async (req, res) => {
-  const { type, title, notes, outcome } = req.body;
+  const { type, title, notes, outcome } = req.body || {};
+  // Basic validation
+  if (!title || !notes) {
+    return res.status(400).json({ error: 'Missing required fields: title and notes are required' });
+  }
   const timestamp = new Date().toISOString().slice(0, 16).replace("T", " ");
   try {
     const { rows } = await db.query(
       "INSERT INTO activities (type, title, notes, outcome, timestamp) VALUES ($1, $2, $3, $4, $5) RETURNING *",
-      [type, title, notes, outcome, timestamp]
+      [type || 'Meeting', title, notes, outcome || null, timestamp]
     );
     res.status(201).json(rows[0]);
   } catch (err) {
-    res.status(500).json({ error: "Database error" });
+    console.error('DB error inserting activity:', err && err.message ? err.message : err);
+    // If it's a relation/table missing error, provide actionable hint
+    if (err && err.code === '42P01') { // undefined_table in Postgres
+      return res.status(500).json({ error: 'Database table missing (activities). Run migrations or allow the app to create tables.' });
+    }
++    res.status(500).json({ error: 'Database error', details: err && err.message ? err.message : String(err) });
   }
 });
 app.delete("/api/activities/:id", async (req, res) => {
@@ -364,21 +667,42 @@ app.post("/api/analytics", async (req, res) => {
 app.get("/api/compliances", async (req, res) => {
   try {
     const { rows } = await db.query("SELECT * FROM compliances ORDER BY id DESC");
+    // For rows without attachments, try to find a filename in reports by matching name->originalname
+    for (const r of rows) {
+      if ((!r.attachments || r.attachments.length === 0) && r.name) {
+        try {
+          const rep = await db.query('SELECT filename FROM reports WHERE originalname = $1 ORDER BY id DESC LIMIT 1', [r.name]);
+          if (rep.rows.length > 0 && rep.rows[0].filename) {
+            r.attachments = [rep.rows[0].filename];
+          }
+        } catch (e) {
+          console.warn('Failed to lookup report for compliance list:', e && e.message ? e.message : e);
+        }
+      }
+    }
     res.json(rows);
   } catch (err) {
-    res.status(500).json({ error: "Database error" });
+    // Log full error (message + stack when available) to help diagnose 500s
+    console.error('Failed to fetch compliances:', err && (err.stack || err.message) ? (err.stack || err.message) : err);
+    // Return helpful debug info in non-production dev mode
+    const payload = { error: 'Database error fetching compliances' };
+    if (process.env.NODE_ENV !== 'production') payload.details = err && err.message ? err.message : String(err);
+    res.status(500).json(payload);
   }
 });
 app.post("/api/compliances", async (req, res) => {
-  const { name, status, due_date, notes } = req.body;
+  const { name, status, due_date, notes, attachments } = req.body;
   try {
     const { rows } = await db.query(
-      "INSERT INTO compliances (name, status, due_date, notes) VALUES ($1, $2, $3, $4) RETURNING *",
-      [name, status, due_date, notes]
+      "INSERT INTO compliances (name, status, due_date, notes, attachments) VALUES ($1, $2, $3, $4, $5) RETURNING *",
+      [name, status, due_date, notes, attachments || null]
     );
     res.status(201).json(rows[0]);
   } catch (err) {
-    res.status(500).json({ error: "Database error" });
+    console.error('Failed to insert compliance:', err && err.message ? err.message : err);
+    // If table missing, give actionable message
+    if (err && err.code === '42P01') return res.status(500).json({ error: 'Database table missing (compliances). Run migrations or allow the server to create tables.' });
+    res.status(500).json({ error: 'Database error', details: err && err.message ? err.message : String(err) });
   }
 });
 
@@ -436,22 +760,116 @@ app.delete("/api/contacts/:id", async (req, res) => {
 // --- Leads Endpoints ---
 app.get("/api/leads", async (req, res) => {
   try {
+    // Optional filtering by owner: /api/leads?owner=username
+    const owner = req.query.owner;
+    if (owner) {
+      const { rows } = await db.query("SELECT * FROM leads WHERE owner = $1 ORDER BY id DESC", [owner]);
+      return res.json(rows);
+    }
     const { rows } = await db.query("SELECT * FROM leads ORDER BY id DESC");
     res.json(rows);
   } catch (err) {
-    res.status(500).json({ error: "Database error" });
+    console.error('Failed to fetch leads:', err && err.stack ? err.stack : err);
+    res.status(500).json({ error: "Database error", details: err && err.message ? err.message : String(err) });
   }
 });
 app.post("/api/leads", async (req, res) => {
-  const { name, stage, value, contact, notes } = req.body;
   try {
-    const { rows } = await db.query(
-      "INSERT INTO leads (name, stage, value, contact, notes) VALUES ($1, $2, $3, $4, $5) RETURNING *",
-      [name, stage, value, contact, notes]
-    );
-    res.status(201).json(rows[0]);
+    // Support bulk upload: { leads: [...] } or single-lead fields
+    if (Array.isArray(req.body.leads)) {
+      const leads = req.body.leads;
+      // Insert leads one-by-one in a transaction for simplicity
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        const inserted = [];
+        for (const l of leads) {
+          const name = l.name || l.Name || l.name || null;
+          const company = l.company || l.Company || null;
+          const status = l.status || 'lead';
+          const owner = l.owner || null;
+          const contact = l.contact || null;
+          const value = l.value || null;
+          const notes = l.notes || l.Notes || null;
+          const { rows } = await client.query(
+            'INSERT INTO leads (name, company, status, owner, contact, value, notes) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *',
+            [name, company, status, owner, contact, value, notes]
+          );
+          inserted.push(rows[0]);
+        }
+        await client.query('COMMIT');
+        res.status(201).json({ leads: inserted });
+      } catch (txErr) {
+        await client.query('ROLLBACK');
+        console.error('Failed to insert leads transaction:', txErr && txErr.message ? txErr.message : txErr);
+        res.status(500).json({ error: 'Failed to insert leads', details: txErr && txErr.message ? txErr.message : String(txErr) });
+      } finally {
+        client.release();
+      }
+    } else {
+      const { name, stage, value, contact, notes } = req.body;
+      const { rows } = await db.query(
+        'INSERT INTO leads (name, status, value, contact, notes) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+        [name, stage || 'lead', value, contact, notes]
+      );
+      res.status(201).json(rows[0]);
+    }
   } catch (err) {
-    res.status(500).json({ error: "Database error" });
+    console.error('Leads endpoint failed:', err && err.message ? err.message : err);
+    res.status(500).json({ error: 'Database error', details: err && err.message ? err.message : String(err) });
+  }
+});
+
+// Bulk update/insert leads
+app.put("/api/leads/bulk-update", async (req, res) => {
+  try {
+    const payload = req.body && (Array.isArray(req.body) ? req.body : req.body.leads ? req.body.leads : null);
+    if (!payload || !Array.isArray(payload) || payload.length === 0) {
+      return res.status(400).json({ error: 'Missing leads array in request body' });
+    }
+
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+      const results = [];
+      for (const item of payload) {
+        const id = item.id ? Number(item.id) : null;
+        const name = item.name || item.Name || null;
+        const company = item.company || item.Company || null;
+        const status = item.status || item.stage || 'lead';
+        const owner = item.owner || null;
+        const contact = item.contact || null;
+        const value = item.value || null;
+        const notes = item.notes || item.Notes || null;
+
+        if (id) {
+          // update existing lead
+          const { rows } = await client.query(
+            'UPDATE leads SET name=$1, company=$2, status=$3, owner=$4, contact=$5, value=$6, notes=$7 WHERE id=$8 RETURNING *',
+            [name, company, status, owner, contact, value, notes, id]
+          );
+          if (rows && rows[0]) results.push(rows[0]);
+        } else {
+          // insert new lead
+          const { rows } = await client.query(
+            'INSERT INTO leads (name, company, status, owner, contact, value, notes) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *',
+            [name, company, status, owner, contact, value, notes]
+          );
+          if (rows && rows[0]) results.push(rows[0]);
+        }
+      }
+      await client.query('COMMIT');
+      res.json({ leads: results });
+    } catch (txErr) {
+      await client.query('ROLLBACK');
+      console.error('bulk-update transaction failed:', txErr && txErr.message ? txErr.message : txErr);
+      res.status(500).json({ error: 'Bulk update failed', details: txErr && txErr.message ? txErr.message : String(txErr) });
+    } finally {
+      client.release();
+    }
+  } catch (err) {
+    console.error('bulk-update handler error:', err && err.message ? err.message : err);
+    res.status(500).json({ error: 'Server error', details: err && err.message ? err.message : String(err) });
   }
 });
 
@@ -498,6 +916,20 @@ app.put("/api/notifications/:id", async (req, res) => {
   }
 });
 
+// Delete notification
+app.delete("/api/notifications/:id", async (req, res) => {
+  try {
+    const { rowCount } = await db.query("DELETE FROM notifications WHERE id = $1", [req.params.id]);
+    if (rowCount > 0) {
+      res.json({ message: "Notification deleted" });
+    } else {
+      res.status(404).json({ error: "Notification not found" });
+    }
+  } catch (err) {
+    res.status(500).json({ error: "Database error" });
+  }
+});
+
 // --- Reports Endpoints ---
 app.get("/api/reports", async (req, res) => {
   try {
@@ -524,59 +956,214 @@ app.post("/api/reports", async (req, res) => {
 });
 
 // PDF parsing
-const fs = require('fs');
-const pdfParse = require('pdf-parse');
+// Parse-related helpers (fs is declared at top of file)
+// Parse = require('pdf-parse');
 app.post('/api/upload', upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ ok: false, message: 'No file uploaded' });
+  // Only attempt PDF parsing for files that look like PDFs. For other file types,
+  // skip parsing to avoid pdf-parse throwing and returning 500.
+  const isPdf = (req.file.mimetype && req.file.mimetype === 'application/pdf') || (req.file.originalname && req.file.originalname.toLowerCase().endsWith('.pdf'));
+  let company = null, year = null, metrics = null, summary = null, esg_score = null;
   try {
-    const dataBuffer = fs.readFileSync(req.file.path);
-    const pdfData = await pdfParse(dataBuffer);
-    const text = pdfData.text;
+    if (isPdf) {
+      try {
+        const dataBuffer = fs.readFileSync(req.file.path);
+        const pdfData = await pdfParse(dataBuffer);
+        const text = pdfData.text || '';
 
-    // Improved extraction logic for more flexible matching
-    let company = null, year = null, metrics = null, summary = null, esg_score = null;
+        // ESG Score: match 'ESG Score', 'ESG rating', 'ESG:', etc. (number or decimal)
+        const scoreMatch = text.match(/ESG\s*(Score|Rating)?\s*[:\-]?\s*(\d+(?:\.\d+)?)/i);
+        if (scoreMatch) esg_score = parseFloat(scoreMatch[2]);
 
-    // ESG Score: match 'ESG Score', 'ESG rating', 'ESG:', etc. (number or decimal)
-    const scoreMatch = text.match(/ESG\s*(Score|Rating)?\s*[:\-]?\s*(\d+(?:\.\d+)?)/i);
-    if (scoreMatch) esg_score = parseFloat(scoreMatch[2]);
+        // Company: match 'Company', 'Organization', 'Firm', etc.
+        const companyMatch = text.match(/(Company|Organization|Firm|Entity)\s*[:\-]?\s*([A-Za-z0-9 &.,'-]+)/i);
+        if (companyMatch) company = companyMatch[2].trim();
 
-    // Company: match 'Company', 'Organization', 'Firm', etc.
-    const companyMatch = text.match(/(Company|Organization|Firm|Entity)\s*[:\-]?\s*([A-Za-z0-9 &.,'-]+)/i);
-    if (companyMatch) company = companyMatch[2].trim();
+        // Year: match 4-digit year, prefer after 'Year', 'Report Year', etc.
+        const yearMatch = text.match(/(Year|Report Year|Reporting Year)?\s*[:\-]?\s*(20\d{2}|19\d{2})/i);
+        if (yearMatch) year = parseInt(yearMatch[2] || yearMatch[1]);
 
-    // Year: match 4-digit year, prefer after 'Year', 'Report Year', etc.
-    const yearMatch = text.match(/(Year|Report Year|Reporting Year)?\s*[:\-]?\s*(20\d{2}|19\d{2})/i);
-    if (yearMatch) year = parseInt(yearMatch[2] || yearMatch[1]);
+        // Metrics: look for ESG keywords, or fallback to 'metrics' line
+        if (/Environment/i.test(text) && /Social/i.test(text) && /Governance/i.test(text)) {
+          metrics = 'Environment, Social, Governance';
+        } else {
+          const metricsMatch = text.match(/Metrics\s*[:\-]?\s*([A-Za-z, ]+)/i);
+          if (metricsMatch) metrics = metricsMatch[1].trim();
+        }
 
-    // Metrics: look for ESG keywords, or fallback to 'metrics' line
-    if (/Environment/i.test(text) && /Social/i.test(text) && /Governance/i.test(text)) {
-      metrics = 'Environment, Social, Governance';
+        // Summary: match 'Summary', 'Overview', or first paragraph after ESG section
+        let summaryMatch = text.match(/(Summary|Overview)\s*[:\-]?\s*([\s\S]{0,500})/i);
+        if (summaryMatch) {
+          summary = summaryMatch[2].split('\n')[0].trim();
+        } else {
+          const esgSection = text.match(/ESG[\s\S]{0,500}/i);
+          if (esgSection) summary = esgSection[0].replace(/\n/g, ' ').slice(0, 200);
+        }
+
+        console.log('Extracted PDF text (truncated):', (text || '').slice(0, 500));
+      } catch (pdfErr) {
+        console.warn('PDF parse failed or not a valid PDF:', pdfErr && pdfErr.message ? pdfErr.message : pdfErr);
+        // continue without parsed metadata
+      }
     } else {
-      const metricsMatch = text.match(/Metrics\s*[:\-]?\s*([A-Za-z, ]+)/i);
-      if (metricsMatch) metrics = metricsMatch[1].trim();
+      // Non-PDF: avoid parsing, leave metadata null
+      console.log('Uploaded non-PDF file, skipping pdf-parse:', req.file.originalname);
     }
 
-    // Summary: match 'Summary', 'Overview', or first paragraph after ESG section
-    let summaryMatch = text.match(/(Summary|Overview)\s*[:\-]?\s*([\s\S]{0,500})/i);
-    if (summaryMatch) {
-      summary = summaryMatch[2].split('\n')[0].trim();
-    } else {
-      // fallback: first 200 chars after ESG section
-      const esgSection = text.match(/ESG[\s\S]{0,500}/i);
-      if (esgSection) summary = esgSection[0].replace(/\n/g, ' ').slice(0, 200);
-    }
-
-    // Insert into reports table
+    // Insert into reports table regardless of whether parsing succeeded
     await pool.query(
       'INSERT INTO reports (filename, originalname, company, year, metrics, summary, esg_score) VALUES ($1, $2, $3, $4, $5, $6, $7)',
       [req.file.filename, req.file.originalname, company, year, metrics, summary, esg_score]
     );
 
     res.json({ ok: true, filename: req.file.filename, originalname: req.file.originalname, company, year, metrics, summary, esg_score });
-    console.log('Extracted PDF text:', text.slice(0, 1000)); // Print first 1000 chars
   } catch (err) {
-    console.error('PDF analysis failed:', err);
-    res.status(500).json({ ok: false, message: 'PDF analysis failed', error: err.message });
+    console.error('Upload endpoint failed:', err && err.message ? err.message : err);
+    res.status(500).json({ ok: false, message: 'Upload failed', error: err && err.message ? err.message : String(err) });
+  }
+});
+
+// Analyze an existing uploaded report (by id or filename) and optionally update DB
+app.post('/api/reports/analyze', async (req, res) => {
+  try {
+    const { id, filename, update = true } = req.body || {};
+    let fileRecord = null;
+    if (id) {
+      const r = await db.query('SELECT * FROM reports WHERE id = $1 LIMIT 1', [id]);
+      if (r.rows.length === 0) return res.status(404).json({ ok: false, error: 'Report not found' });
+      fileRecord = r.rows[0];
+    } else if (filename) {
+      const r = await db.query('SELECT * FROM reports WHERE filename = $1 ORDER BY id DESC LIMIT 1', [filename]);
+      if (r.rows.length === 0) return res.status(404).json({ ok: false, error: 'Report not found' });
+      fileRecord = r.rows[0];
+    } else {
+      return res.status(400).json({ ok: false, error: 'id or filename is required' });
+    }
+
+    const filePath = path.join(__dirname, 'uploads', fileRecord.filename);
+    if (!fs.existsSync(filePath)) return res.status(404).json({ ok: false, error: 'File missing on disk' });
+
+    const dataBuffer = fs.readFileSync(filePath);
+    const pdfData = await pdfParse(dataBuffer);
+    const text = pdfData.text || '';
+
+    // Reuse extraction logic similar to upload endpoint
+    let company = fileRecord.company || null;
+    let year = fileRecord.year || null;
+    let metrics = fileRecord.metrics || null;
+    let summary = fileRecord.summary || null;
+    let esg_score = fileRecord.esg_score || null;
+
+    const scoreMatch = text.match(/ESG\s*(Score|Rating)?\s*[:\-]?\s*(\d+(?:\.\d+)?)/i);
+    if (scoreMatch) esg_score = parseFloat(scoreMatch[2]);
+    const companyMatch = text.match(/(Company|Organization|Firm|Entity)\s*[:\-]?\s*([A-Za-z0-9 &.,'-]+)/i);
+    if (companyMatch) company = companyMatch[2].trim();
+    const yearMatch = text.match(/(Year|Report Year|Reporting Year)?\s*[:\-]?\s*(20\d{2}|19\d{2})/i);
+    if (yearMatch) year = parseInt(yearMatch[2] || yearMatch[1]);
+    if (/Environment/i.test(text) && /Social/i.test(text) && /Governance/i.test(text)) {
+      metrics = 'Environment, Social, Governance';
+    } else {
+      const metricsMatch = text.match(/Metrics\s*[:\-]?\s*([A-Za-z, ]+)/i);
+      if (metricsMatch) metrics = metricsMatch[1].trim();
+    }
+    let summaryMatch = text.match(/(Summary|Overview)\s*[:\-]?\s*([\s\S]{0,500})/i);
+    if (summaryMatch) summary = summaryMatch[2].split('\n')[0].trim();
+    else {
+      const esgSection = text.match(/ESG[\s\S]{0,500}/i);
+      if (esgSection) summary = esgSection[0].replace(/\n/g, ' ').slice(0, 200);
+    }
+
+    const result = { ok: true, id: fileRecord.id, filename: fileRecord.filename, originalname: fileRecord.originalname, company, year, metrics, summary, esg_score };
+
+    if (update) {
+      try {
+        await db.query('UPDATE reports SET company=$1, year=$2, metrics=$3, summary=$4, esg_score=$5 WHERE id=$6', [company, year, metrics, summary, esg_score, fileRecord.id]);
+      } catch (e) {
+        console.warn('Failed to update report metadata during analysis:', e && e.message ? e.message : e);
+      }
+    }
+
+    return res.json(result);
+  } catch (err) {
+    console.error('reports/analyze failed:', err && err.message ? err.message : err);
+    return res.status(500).json({ ok: false, error: 'Analysis failed', details: err && err.message ? err.message : String(err) });
+  }
+});
+
+// Serve uploaded files by filename from server/uploads
+app.get('/files/:filename', async (req, res) => {
+  try {
+    const filename = req.params.filename;
+    const filePath = path.join(__dirname, 'uploads', filename);
+    if (!fs.existsSync(filePath)) return res.status(404).send('File not found');
+
+    // Try to find the original name from reports table so we can set a
+    // meaningful Content-Type and Content-Disposition (so PDFs preview inline).
+    let originalname = null;
+    try {
+      const r = await db.query('SELECT originalname FROM reports WHERE filename = $1 ORDER BY id DESC LIMIT 1', [filename]);
+      if (r && r.rows && r.rows[0] && r.rows[0].originalname) originalname = r.rows[0].originalname;
+    } catch (e) {
+      console.warn('Failed to lookup originalname for file:', e && e.message ? e.message : e);
+    }
+
+    // Derive extension (from originalname if available, else from stored filename)
+    const nameToCheck = originalname || filename;
+    const m = (nameToCheck || '').match(/\.([0-9a-zA-Z]+)(?:\?.*)?$/);
+    const ext = m ? m[1].toLowerCase() : '';
+
+    // Basic content-type mapping for common types (expandable)
+    const contentTypes = {
+      pdf: 'application/pdf',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      gif: 'image/gif',
+      txt: 'text/plain',
+      csv: 'text/csv',
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      xls: 'application/vnd.ms-excel',
+      doc: 'application/msword',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      zip: 'application/zip'
+    };
+
+    let ct = contentTypes[ext] || 'application/octet-stream';
+
+    // If we don't have a helpful extension / mapping, attempt to detect PDF by
+    // reading the file magic bytes. This lets us preview PDFs even if
+    // reports.originalname was not set for older uploads.
+    if (ct === 'application/octet-stream') {
+      try {
+        const fd = fs.openSync(filePath, 'r');
+        const header = Buffer.alloc(4);
+        fs.readSync(fd, header, 0, 4, 0);
+        fs.closeSync(fd);
+        const sig = header.toString('utf8');
+        if (sig === '%PDF') {
+          ct = 'application/pdf';
+        }
+      } catch (e) {
+        // If detection fails, keep application/octet-stream
+        console.warn('Failed to detect file magic for', filename, e && e.message ? e.message : e);
+      }
+    }
+
+    res.setHeader('Content-Type', ct);
+
+    // For PDFs prefer inline preview; for others force download with original name
+    if (ct === 'application/pdf') {
+      if (originalname) res.setHeader('Content-Disposition', `inline; filename="${originalname.replace(/\"/g, '')}"`);
+      else res.setHeader('Content-Disposition', 'inline');
+    } else {
+      if (originalname) res.setHeader('Content-Disposition', `attachment; filename="${originalname.replace(/\"/g, '')}"`);
+      else res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    }
+
+    return res.sendFile(filePath);
+  } catch (err) {
+    console.error('Failed to serve file:', err && err.stack ? err.stack : err);
+    res.status(500).send('File serve error');
   }
 });
 
@@ -590,8 +1177,292 @@ app.get(/^\/(?!api).*/, (req, res) => {
 // Start server on all interfaces (important for Windows/VMs)
 app.listen(5000, () => {
   console.log("Server running on port 5000");
+  try {
+    const routes = [];
+    if (app._router && Array.isArray(app._router.stack)) {
+      app._router.stack.forEach(m => {
+        if (m && m.route && m.route.path) {
+          const methods = Object.keys(m.route.methods).join(',');
+          routes.push(`${methods.toUpperCase()} ${m.route.path}`);
+        }
+      });
+      console.log('Registered routes:\n' + routes.join('\n'));
+    } else {
+      console.log('Router stack not available; skipping route listing');
+    }
+  } catch (e) {
+    console.warn('Failed to list routes:', e && e.message ? e.message : e);
+  }
 });
 
 process.on('unhandledRejection', (err) => {
   console.error('Unhandled rejection:', err);
+});
+
+// Serve uploaded files by filename from server/uploads
+app.get('/files/:filename', async (req, res) => {
+  try {
+    const filename = req.params.filename;
+    const filePath = path.join(__dirname, 'uploads', filename);
+    if (!fs.existsSync(filePath)) return res.status(404).send('File not found');
+
+    // Try to find the original name from reports table so we can set a
+    // meaningful Content-Type and Content-Disposition (so PDFs preview inline).
+    let originalname = null;
+    try {
+      const r = await db.query('SELECT originalname FROM reports WHERE filename = $1 ORDER BY id DESC LIMIT 1', [filename]);
+      if (r && r.rows && r.rows[0] && r.rows[0].originalname) originalname = r.rows[0].originalname;
+    } catch (e) {
+      console.warn('Failed to lookup originalname for file:', e && e.message ? e.message : e);
+    }
+
+    // Derive extension (from originalname if available, else from stored filename)
+    const nameToCheck = originalname || filename;
+    const m = (nameToCheck || '').match(/\.([0-9a-zA-Z]+)(?:\?.*)?$/);
+    const ext = m ? m[1].toLowerCase() : '';
+
+    // Basic content-type mapping for common types (expandable)
+    const contentTypes = {
+      pdf: 'application/pdf',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      gif: 'image/gif',
+      txt: 'text/plain',
+      csv: 'text/csv',
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      xls: 'application/vnd.ms-excel',
+      doc: 'application/msword',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      zip: 'application/zip'
+    };
+
+    let ct = contentTypes[ext] || 'application/octet-stream';
+
+    // If we don't have a helpful extension / mapping, attempt to detect PDF by
+    // reading the file magic bytes. This lets us preview PDFs even if
+    // reports.originalname was not set for older uploads.
+    if (ct === 'application/octet-stream') {
+      try {
+        const fd = fs.openSync(filePath, 'r');
+        const header = Buffer.alloc(4);
+        fs.readSync(fd, header, 0, 4, 0);
+        fs.closeSync(fd);
+        const sig = header.toString('utf8');
+        if (sig === '%PDF') {
+          ct = 'application/pdf';
+        }
+      } catch (e) {
+        // If detection fails, keep application/octet-stream
+        console.warn('Failed to detect file magic for', filename, e && e.message ? e.message : e);
+      }
+    }
+
+    res.setHeader('Content-Type', ct);
+
+    // For PDFs prefer inline preview; for others force download with original name
+    if (ct === 'application/pdf') {
+      if (originalname) res.setHeader('Content-Disposition', `inline; filename="${originalname.replace(/\"/g, '')}"`);
+      else res.setHeader('Content-Disposition', 'inline');
+    } else {
+      if (originalname) res.setHeader('Content-Disposition', `attachment; filename="${originalname.replace(/\"/g, '')}"`);
+      else res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    }
+
+    return res.sendFile(filePath);
+  } catch (err) {
+    console.error('Failed to serve file:', err && err.stack ? err.stack : err);
+    res.status(500).send('File serve error');
+  }
+});
+
+// Get single compliance
+app.get('/api/compliances/:id', async (req, res) => {
+  try {
+    const { rows } = await db.query('SELECT * FROM compliances WHERE id = $1', [req.params.id]);
+    if (rows.length === 0) return res.status(404).json({ error: 'Not found' });
+    const row = rows[0];
+    // If attachments are not set, attempt to resolve a stored filename from the reports table
+    if ((!row.attachments || row.attachments.length === 0) && row.name) {
+      try {
+        const rep = await db.query('SELECT filename FROM reports WHERE originalname = $1 ORDER BY id DESC LIMIT 1', [row.name]);
+        if (rep.rows.length > 0 && rep.rows[0].filename) {
+          row.attachments = [rep.rows[0].filename];
+        }
+      } catch (e) {
+        console.warn('Failed to lookup report for compliance:', e && e.message ? e.message : e);
+      }
+    }
+    res.json(row);
+  } catch (err) {
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// Update compliance (partial)
+app.put('/api/compliances/:id', async (req, res) => {
+  const { name, status, due_date, notes } = req.body;
+  try {
+    const { rows } = await db.query(
+      'UPDATE compliances SET name = COALESCE($1, name), status = COALESCE($2, status), due_date = COALESCE($3, due_date), notes = COALESCE($4, notes) WHERE id = $5 RETURNING *',
+      [name, status, due_date, notes, req.params.id]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'Not found' });
+    res.json(rows[0]);
+  } catch (err) {
+    console.error('Failed to update compliance:', err && err.message ? err.message : err);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// Delete compliance
+app.delete('/api/compliances/:id', async (req, res) => {
+  try {
+    const { rowCount } = await db.query('DELETE FROM compliances WHERE id = $1', [req.params.id]);
+    if (rowCount === 0) return res.status(404).json({ error: 'Not found' });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Failed to delete compliance:', err && err.message ? err.message : err);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// Delete an active user (admin)
+app.post('/api/users/delete', async (req, res) => {
+  const { id } = req.body || {};
+  if (!id) return res.status(400).json({ ok: false, error: 'id required' });
+  try {
+    const { rowCount } = await pool.query('DELETE FROM users WHERE id = $1', [id]);
+    if (rowCount === 0) return res.status(404).json({ ok: false, error: 'User not found' });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete user failed:', err);
+    res.status(500).json({ ok: false, error: 'Database error' });
+  }
+});
+
+// Delete an active user (admin) - RESTful DELETE variant
+app.delete('/api/users/:id', async (req, res) => {
+  const id = req.params.id;
+  if (!id) return res.status(400).json({ ok: false, error: 'id required' });
+  try {
+    const { rowCount } = await pool.query('DELETE FROM users WHERE id = $1', [id]);
+    if (rowCount === 0) return res.status(404).json({ ok: false, error: 'User not found' });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete user (DELETE) failed:', err);
+    res.status(500).json({ ok: false, error: 'Database error' });
+  }
+});
+
+// Delete pending signup (alias for reject) - optional
+app.post('/api/pending-users/delete', async (req, res) => {
+  const { id } = req.body || {};
+  if (!id) return res.status(400).json({ ok: false, error: 'id required' });
+  try {
+    await pool.query('DELETE FROM pending_users WHERE id = $1', [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete pending failed:', err);
+    res.status(500).json({ ok: false, error: 'Database error' });
+  }
+});
+
+// Update single lead status (used by client UI)
+app.put('/api/leads/:id/status', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { status } = req.body || {};
+    if (!status) return res.status(400).json({ error: 'Missing status in request body' });
+    const { rows } = await db.query('UPDATE leads SET status = $1 WHERE id = $2 RETURNING *', [status, id]);
+    if (!rows || rows.length === 0) return res.status(404).json({ error: 'Lead not found' });
+    res.json(rows[0]);
+  } catch (err) {
+    console.error('Failed to update lead status:', err && err.message ? err.message : err);
+    res.status(500).json({ error: 'Database error updating status' });
+  }
+});
+
+// Tolerant handler: accept POST/PATCH as well for status updates (some clients/proxies may change the method)
+app.all('/api/leads/:id/status', async (req, res, next) => {
+  // If the specific PUT route already handled it, this will be skipped; otherwise handle here.
+  try {
+    console.log('DEBUG: /api/leads/:id/status reached with method', req.method, 'params:', req.params);
+    if (req.method !== 'PUT' && req.method !== 'POST' && req.method !== 'PATCH') return next();
+    const id = Number(req.params.id);
+    const { status } = req.body || {};
+    if (!status) return res.status(400).json({ error: 'Missing status in request body' });
+    const { rows } = await db.query('UPDATE leads SET status = $1 WHERE id = $2 RETURNING *', [status, id]);
+    if (!rows || rows.length === 0) return res.status(404).json({ error: 'Lead not found' });
+    return res.json(rows[0]);
+  } catch (err) {
+    console.error('Tolerant status handler failed:', err && err.message ? err.message : err);
+    return res.status(500).json({ error: 'Database error updating status' });
+  }
+});
+
+// Fallback: accept POST /api/leads/status with { id, status } in body
+app.post('/api/leads/status', async (req, res) => {
+  try {
+    const { id, status } = req.body || {};
+    if (!id || !status) return res.status(400).json({ error: 'Missing id or status in request body' });
+    const iid = Number(id);
+    const { rows } = await db.query('UPDATE leads SET status = $1 WHERE id = $2 RETURNING *', [status, iid]);
+    if (!rows || rows.length === 0) return res.status(404).json({ error: 'Lead not found' });
+    res.json(rows[0]);
+  } catch (err) {
+    console.error('Fallback status update failed:', err && err.message ? err.message : err);
+    res.status(500).json({ error: 'Database error updating status' });
+  }
+});
+
+// Re-analyze ALL reports (useful to backfill metadata for older uploads)
+app.post('/api/reports/analyze-all', async (req, res) => {
+  try {
+    const r = await db.query('SELECT id, filename FROM reports ORDER BY id ASC');
+    const rows = r.rows || [];
+    const results = [];
+    for (const row of rows) {
+      try {
+        const filePath = path.join(__dirname, 'uploads', row.filename);
+        if (!fs.existsSync(filePath)) {
+          results.push({ id: row.id, ok: false, error: 'missing file' });
+          continue;
+        }
+        const dataBuffer = fs.readFileSync(filePath);
+        const pdfData = await pdfParse(dataBuffer);
+        const text = pdfData.text || '';
+
+        // Extract same fields as single analyze
+        let company = null, year = null, metrics = null, summary = null, esg_score = null;
+        const scoreMatch = text.match(/ESG\s*(Score|Rating)?\s*[:\-]?\s*(\d+(?:\.\d+)?)/i);
+        if (scoreMatch) esg_score = parseFloat(scoreMatch[2]);
+        const companyMatch = text.match(/(Company|Organization|Firm|Entity)\s*[:\-]?\s*([A-Za-z0-9 &.,'-]+)/i);
+        if (companyMatch) company = companyMatch[2].trim();
+        const yearMatch = text.match(/(Year|Report Year|Reporting Year)?\s*[:\-]?\s*(20\d{2}|19\d{2})/i);
+        if (yearMatch) year = parseInt(yearMatch[2] || yearMatch[1]);
+        if (/Environment/i.test(text) && /Social/i.test(text) && /Governance/i.test(text)) {
+          metrics = 'Environment, Social, Governance';
+        } else {
+          const metricsMatch = text.match(/Metrics\s*[:\-]?\s*([A-Za-z, ]+)/i);
+          if (metricsMatch) metrics = metricsMatch[1].trim();
+        }
+        let summaryMatch = text.match(/(Summary|Overview)\s*[:\-]?\s*([\s\S]{0,500})/i);
+        if (summaryMatch) summary = summaryMatch[2].split('\n')[0].trim();
+        else {
+          const esgSection = text.match(/ESG[\s\S]{0,500}/i);
+          if (esgSection) summary = esgSection[0].replace(/\n/g, ' ').slice(0, 200);
+        }
+
+        await db.query('UPDATE reports SET company=$1, year=$2, metrics=$3, summary=$4, esg_score=$5 WHERE id=$6', [company, year, metrics, summary, esg_score, row.id]);
+        results.push({ id: row.id, ok: true, company, year, esg_score });
+      } catch (e) {
+        results.push({ id: row.id, ok: false, error: e && e.message ? e.message : String(e) });
+      }
+    }
+    res.json({ ok: true, results });
+  } catch (err) {
+    console.error('analyze-all failed:', err && err.message ? err.message : err);
+    res.status(500).json({ ok: false, error: 'analyze-all failed', details: err && err.message ? err.message : String(err) });
+  }
 });
